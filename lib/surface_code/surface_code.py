@@ -728,7 +728,7 @@ class SmoothMergeCircuit(SurfaceCodeCircuit):
         for log in ("0", "1"):
             qc = self.circuit[log]
             reg_u = next(r for r in qc.qregs if r.name == "code_qubit")
-            reg_l = next(r for r in qc.qregs if r.name == "right_code_qubit")
+            reg_l = next(r for r in qc.qregs if r.name == "lower_code_qubit")
 
             creg_names = {r.name for r in qc.cregs}
             if "code_bit" in creg_names:
@@ -736,10 +736,10 @@ class SmoothMergeCircuit(SurfaceCodeCircuit):
             else:
                 bits_u = ClassicalRegister(self.d**2, "code_bit")
                 qc.add_register(bits_u)
-            if "right_code_bit" in creg_names:
-                bits_l = next(r for r in qc.cregs if r.name == "right_code_bit")
+            if "lower_code_bit" in creg_names:
+                bits_l = next(r for r in qc.cregs if r.name == "lower_code_bit")
             else:
-                bits_l = ClassicalRegister(self.d**2, "right_code_bit")
+                bits_l = ClassicalRegister(self.d**2, "lower_code_bit")
                 qc.add_register(bits_l)
 
             if self.basis == "x":
@@ -753,18 +753,18 @@ class SmoothMergeCircuit(SurfaceCodeCircuit):
         then append the Z-parity merge round(s).
 
         The upper code's registers are reused as-is; the lower code's
-        registers are copied under a "right_" prefix so register names do not
+        registers are copied under a "lower_" prefix so register names do not
         collide.
         """
         qc_u = self.upper_code.circuit[log]
         qc_l = self.lower_code.circuit[log]
 
-        right_qregs = [QuantumRegister(r.size, "right_" + r.name) for r in qc_l.qregs]
-        right_cregs = [ClassicalRegister(r.size, "right_" + r.name) for r in qc_l.cregs]
+        lower_qregs = [QuantumRegister(r.size, "lower_" + r.name) for r in qc_l.qregs]
+        lower_cregs = [ClassicalRegister(r.size, "lower_" + r.name) for r in qc_l.cregs]
 
         combined = QuantumCircuit(
             *qc_u.qregs, *qc_u.cregs,
-            *right_qregs, *right_cregs,
+            *lower_qregs, *lower_cregs,
             self.merge_ancilla,
             name="merge_" + log,
         )
@@ -772,8 +772,8 @@ class SmoothMergeCircuit(SurfaceCodeCircuit):
         # qc_u as base, then qc_l's qubits and gates appended onto it
         upper_qubits = [q for reg in qc_u.qregs for q in reg]
         upper_clbits = [c for reg in qc_u.cregs for c in reg]
-        lower_qubits = [q for reg in right_qregs for q in reg]
-        lower_clbits = [c for reg in right_cregs for c in reg]
+        lower_qubits = [q for reg in lower_qregs for q in reg]
+        lower_clbits = [c for reg in lower_cregs for c in reg]
         combined.compose(qc_u, qubits=upper_qubits, clbits=upper_clbits, inplace=True)
         combined.compose(qc_l, qubits=lower_qubits, clbits=lower_clbits, inplace=True)
 
