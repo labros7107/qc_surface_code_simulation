@@ -288,6 +288,72 @@ class SurfaceCodeCircuit():
             self.circuit[log].add_register(self.code_bit)
             self.circuit[log].measure(self.code_qubit, self.code_bit)
 
+    def _token2rows(self, token):
+        """One code's data-qubit readout as a list of d rows of ints.
+
+        The token is little-endian (Qiskit prints the highest bit first), so it
+        is reversed before being laid out row-major into the d x d grid.
+        """
+        readout = token[::-1]
+        if len(readout) != self.d**2:
+            raise ValueError(
+                "Expected a {}-bit code readout, got {!r}".format(self.d**2, token)
+            )
+        return [[int(b) for b in readout[i * self.d:(i + 1) * self.d]]
+                for i in range(self.d)]
+
+    # labels of the code-readout tokens, in the order they are printed by
+    # Qiskit (registers are printed in reverse order of creation, so the last
+    # readout register added comes first)
+    _code_token_labels = ("code",)
+
+    def _logical_grid(self, tokens):
+        """The data-qubit readout as a single grid of rows, spanning the whole
+        patch. A single code is already one grid; merged codes combine both.
+        """
+        return self._token2rows(tokens[0])
+
+    def logical_measurement(self, string, basis=None):
+        """Logical measurement of the (possibly merged) patch.
+
+        Args:
+            string (str): A result string from the Aer simulator, e.g.
+                '101110000 0110 0000 ...' for a single d=3 code or
+                '0011 1111 00 00 ...' for a merge of two d=2 codes.
+            basis (str): Basis the logical measurement is performed in, "z" or
+                "x". Defaults to the basis the circuit was prepared in.
+
+        Returns:
+            list: The parity of every row (basis "z") or every column
+                (basis "x") of the patch's data qubits. Only the leading
+                code-readout tokens are used; the syndrome and merge tokens
+                that follow are ignored. Each parity is a representation of the
+                same logical measurement, so they should all agree.
+
+        Additional information:
+            Merged patches are measured as one circuit, not as two separate
+            codes. A rough merge sits left to right, so a row spans both codes;
+            a smooth merge is stacked top to bottom, so a column does.
+        """
+        if basis is None:
+            basis = self.basis
+        if basis not in ("x", "z"):
+            raise ValueError("basis must be 'x' or 'z'")
+
+        tokens = string.split()
+        if len(tokens) < len(self._code_token_labels):
+            raise ValueError(
+                "Expected at least {} tokens, got {!r}".format(
+                    len(self._code_token_labels), string
+                )
+            )
+        grid = self._logical_grid(tokens)
+
+        if basis == "z":
+            return [sum(row) % 2 for row in grid]
+        return [sum(grid[r][c] for r in range(len(grid))) % 2
+                for c in range(len(grid[0]))]
+
     def _string2changes(self, string):
         basis = self.basis
 
@@ -554,13 +620,38 @@ class RoughMergeCircuit(SurfaceCodeCircuit):
     them; the XOR of the seam outcomes equals X_L(left) * X_L(right).
     """
 
+    # readout is added as code_bit (left) then right_code_bit, and Qiskit
+    # prints registers in reverse order of creation
+    _code_token_labels = ("right", "left")
+
+    def _logical_grid(self, tokens):
+        """The two codes sit left to right, so each row of the patch is a row
+        of the left code followed by the same row of the right code, giving a
+        2d-wide by d-tall grid whose rows span both codes.
+        """
+        left = self._token2rows(tokens[1])
+        right = self._token2rows(tokens[0])
+        return [left[i] + right[i] for i in range(self.d)]
+
     def __init__(self, d, T, basis="z", resets=True, is_final=True, flip=None):
         # T=0 keeps the base init from building an unused standalone code; the
         # left/right codes below are the real ones carrying the syndrome rounds.
         super().__init__(d, T=0, basis=basis, resets=resets, is_final=False)
 
-        self.left_code = SurfaceCodeCircuit(d=d, T=T, basis=basis, resets=resets, is_final=False)
-        self.right_code = SurfaceCodeCircuit(d=d, T=T, basis=basis, resets=resets, is_final=False)
+        left_code = SurfaceCodeCircuit(d=d, T=T, basis=basis, resets=resets, is_final=False)
+        right_code = SurfaceCodeCircuit(d=d, T=T, basis=basis, resets=resets, is_final=False)
+        self._setup_merged_codes(left_code, right_code, is_final, flip)
+
+    def _setup_merged_codes(self, left_code, right_code, is_final, flip=None):
+        """Attach the two constituent codes and build the merged circuits.
+
+        Split out of __init__ so a subclass can supply prebuilt codes instead.
+        """
+        self.left_code = left_code
+        self.right_code = right_code
+        # aliases so shared helpers can be agnostic about code position
+        self.code_a = left_code
+        self.code_b = right_code
 
         if flip == "z":
             self.left_code.z(["0", "1"])
@@ -570,15 +661,12 @@ class RoughMergeCircuit(SurfaceCodeCircuit):
 
         # the merge seam: right column of the left code faces the left column
         # of the right code, row by row (both are X-logical boundaries)
-        self.merge_ancillas = d
-        self.merge_ancilla = QuantumRegister(d, "merge_qubit")
-        self.merge_pairs = [((j + 1) * d - 1, j * d) for j in range(d)]
+        self.merge_ancillas = self.d
+        self.merge_ancilla = QuantumRegister(self.d, "merge_qubit")
+        self.merge_pairs = [((j + 1) * self.d - 1, j * self.d) for j in range(self.d)]
 
-        self.d = d
-        self.n = 2 * d**2 + self.merge_ancillas
+        self.n = 2 * self.d**2 + self.merge_ancillas
         self.T = self.left_code.T
-        self.basis = basis
-        self._resets = resets
 
         self.circuit = {}
         for log in ("0", "1"):
@@ -617,9 +705,9 @@ class RoughMergeCircuit(SurfaceCodeCircuit):
             qc.measure(reg_l, bits_l)
             qc.measure(reg_r, bits_r)
 
-    def _build_merged_circuit(self, log):
-        """Combine the left and right code circuits into a single circuit,
-        then append the X-parity merge round(s).
+    def _compose_merged_circuit(self, log):
+        """Compose both code circuits into one circuit, returning it along with
+        the data-qubit views of each code.
 
         The left code's registers are reused as-is; the right code's registers
         are copied under a "right_" prefix so register names do not collide.
@@ -650,12 +738,20 @@ class RoughMergeCircuit(SurfaceCodeCircuit):
         # ancillas)
         code_l = combined.qubits[0:self.d**2]
         code_r = combined.qubits[qc_l.num_qubits:qc_l.num_qubits + self.d**2]
+        return combined, code_l, code_r
 
-        # one seam round per syndrome round the codes ran (at least one)
-        n_merge = self.left_code.T or 1
+    def _run_merge_rounds(self, merged, code_a, code_b, t_offset=0):
+        """One seam round per syndrome round the codes ran (at least one)."""
+        n_merge = self.code_a.T or 1
         for t in range(n_merge):
-            self._merge_round(combined, code_l, code_r, t)
+            self._merge_round(merged, code_a, code_b, t_offset + t)
 
+    def _build_merged_circuit(self, log):
+        """Combine the left and right code circuits into a single circuit,
+        then append the X-parity merge round(s).
+        """
+        combined, code_a, code_b = self._compose_merged_circuit(log)
+        self._run_merge_rounds(combined, code_a, code_b)
         return combined
 
     def _merge_round(self, merged, code_l, code_r, t):
@@ -686,31 +782,53 @@ class SmoothMergeCircuit(SurfaceCodeCircuit):
     seam outcomes equals Z_L(upper) * Z_L(lower).
     """
 
+    # readout is added as code_bit (upper) then lower_code_bit, and Qiskit
+    # prints registers in reverse order of creation
+    _code_token_labels = ("lower", "upper")
+
+    def _logical_grid(self, tokens):
+        """The two codes are stacked top and bottom, so the patch is the upper
+        code's rows followed by the lower code's, giving a d-wide by 2d-tall
+        grid whose columns span both codes.
+        """
+        upper = self._token2rows(tokens[1])
+        lower = self._token2rows(tokens[0])
+        return upper + lower
+
     def __init__(self, d, T, basis="z", resets=True, is_final=True, flip=None):
         # T=0 keeps the base init from building an unused standalone code; the
         # upper/lower codes below are the real ones carrying the syndrome rounds.
         super().__init__(d, T=0, basis=basis, resets=resets, is_final=False)
 
-        self.upper_code = SurfaceCodeCircuit(d=d, T=T, basis=basis, resets=resets, is_final=False)
-        self.lower_code = SurfaceCodeCircuit(d=d, T=T, basis=basis, resets=resets, is_final=False)
+        upper_code = SurfaceCodeCircuit(d=d, T=T, basis=basis, resets=resets, is_final=False)
+        lower_code = SurfaceCodeCircuit(d=d, T=T, basis=basis, resets=resets, is_final=False)
+        self._setup_merged_codes(upper_code, lower_code, is_final, flip)
+
+    def _setup_merged_codes(self, upper_code, lower_code, is_final, flip=None):
+        """Attach the two constituent codes and build the merged circuits.
+
+        Split out of __init__ so a subclass can supply prebuilt codes instead.
+        """
+        self.upper_code = upper_code
+        self.lower_code = lower_code
+        # aliases so shared helpers can be agnostic about code position
+        self.code_a = upper_code
+        self.code_b = lower_code
 
         if flip == "z":
             self.upper_code.z(["0", "1"])
-        
+
         elif flip == "x":
             self.upper_code.x(["0", "1"])
 
         # the merge seam: bottom row of the upper code faces the top row of
         # the lower code, column by column (both are Z-logical boundaries)
-        self.merge_ancillas = d
-        self.merge_ancilla = QuantumRegister(d, "merge_qubit")
-        self.merge_pairs = [(d * (d - 1) + j, j) for j in range(d)]
+        self.merge_ancillas = self.d
+        self.merge_ancilla = QuantumRegister(self.d, "merge_qubit")
+        self.merge_pairs = [(self.d * (self.d - 1) + j, j) for j in range(self.d)]
 
-        self.d = d
-        self.n = 2 * d**2 + self.merge_ancillas
+        self.n = 2 * self.d**2 + self.merge_ancillas
         self.T = self.upper_code.T
-        self.basis = basis
-        self._resets = resets
 
         self.circuit = {}
         for log in ("0", "1"):
@@ -748,13 +866,12 @@ class SmoothMergeCircuit(SurfaceCodeCircuit):
             qc.measure(reg_u, bits_u)
             qc.measure(reg_l, bits_l)
 
-    def _build_merged_circuit(self, log):
-        """Combine the upper and lower code circuits into a single circuit,
-        then append the Z-parity merge round(s).
+    def _compose_merged_circuit(self, log):
+        """Compose both code circuits into one circuit, returning it along with
+        the data-qubit views of each code.
 
-        The upper code's registers are reused as-is; the lower code's
-        registers are copied under a "lower_" prefix so register names do not
-        collide.
+        The upper code's registers are reused as-is; the lower code's registers
+        are copied under a "lower_" prefix so register names do not collide.
         """
         qc_u = self.upper_code.circuit[log]
         qc_l = self.lower_code.circuit[log]
@@ -782,12 +899,20 @@ class SmoothMergeCircuit(SurfaceCodeCircuit):
         # syndrome ancillas)
         code_u = combined.qubits[0:self.d**2]
         code_l = combined.qubits[qc_u.num_qubits:qc_u.num_qubits + self.d**2]
+        return combined, code_u, code_l
 
-        # one seam round per syndrome round the codes ran (at least one)
-        n_merge = self.upper_code.T or 1
+    def _run_merge_rounds(self, merged, code_a, code_b, t_offset=0):
+        """One seam round per syndrome round the codes ran (at least one)."""
+        n_merge = self.code_a.T or 1
         for t in range(n_merge):
-            self._merge_round(combined, code_u, code_l, t)
+            self._merge_round(merged, code_a, code_b, t_offset + t)
 
+    def _build_merged_circuit(self, log):
+        """Combine the upper and lower code circuits into a single circuit,
+        then append the Z-parity merge round(s).
+        """
+        combined, code_u, code_l = self._compose_merged_circuit(log)
+        self._run_merge_rounds(combined, code_u, code_l)
         return combined
 
     def _merge_round(self, merged, code_u, code_l, t):
@@ -807,6 +932,166 @@ class SmoothMergeCircuit(SurfaceCodeCircuit):
             merged.measure(self.merge_ancilla[k], creg[k])
             if self._resets:
                 merged.reset(self.merge_ancilla[k])
+
+
+class _SplitMergeMixin:
+    """Merge -> split -> merge sequencing, shared by the rough and smooth
+    split-merge circuits.
+
+    Subclasses supply :attr:`_split_basis` (the basis the seam data qubits are
+    measured in when splitting) and :attr:`_other_prefix` (the register prefix
+    the composed circuit uses for the second code's ancillas).
+    """
+
+    _split_basis = "z"
+    _other_prefix = "right_"
+
+    def _code_stabilizer_round(self, merged, data_qubits, code, r, prefix):
+        """One syndrome round of `code`, applied to the composed circuit.
+
+        Mirrors SurfaceCodeCircuit.syndrome_measurement, which cannot be reused
+        directly because it writes to `self.circuit[log]` rather than to a
+        circuit composed from two codes.
+        """
+        reg_z = next(reg for reg in merged.qregs
+                     if reg.name == prefix + "zplaq_qubit")
+        reg_x = next(reg for reg in merged.qregs
+                     if reg.name == prefix + "xplaq_qubit")
+
+        zcreg = ClassicalRegister(
+            code._num_z, prefix + "merged_round_" + str(r) + "_zplaq_bit")
+        xcreg = ClassicalRegister(
+            code._num_x, prefix + "merged_round_" + str(r) + "_xplaq_bit")
+        merged.add_register(zcreg)
+        merged.add_register(xcreg)
+
+        merged.h(reg_x)
+
+        for j in range(4):
+            for p, plaq in enumerate(code.zplaqs):
+                c = plaq[j]
+                if c is not None:
+                    merged.cx(data_qubits[c], reg_z[p])
+            for p, plaq in enumerate(code.xplaqs):
+                c = plaq[j]
+                if c is not None:
+                    merged.cx(reg_x[p], data_qubits[c])
+
+        merged.h(reg_x)
+
+        for j in range(code._num_x):
+            merged.measure(reg_x[j], xcreg[j])
+            if self._resets:
+                merged.reset(reg_x[j])
+        for j in range(code._num_z):
+            merged.measure(reg_z[j], zcreg[j])
+            if self._resets:
+                merged.reset(reg_z[j])
+
+    def _merged_syndrome_round(self, merged, code_a, code_b, r, seam_t):
+        """One full round on the merged patch: each code's own stabilizers plus
+        a seam round, so the seam stays monitored while the codes are
+        stabilized.
+        """
+        self._code_stabilizer_round(merged, code_a, self.code_a, r, "")
+        self._code_stabilizer_round(merged, code_b, self.code_b, r, self._other_prefix)
+        self._merge_round(merged, code_a, code_b, seam_t)
+
+    def _split_round(self, merged, code_a, code_b):
+        """Cut the two codes apart by measuring the facing seam data qubits in
+        the split basis, then resetting them.
+
+        This is the same set of qubits the merge coupled, matching the
+        `MR 16 38` seam measurement of the reference stim split circuits.
+
+        Note that this is destructive: directly measuring data qubits is not a
+        stabilizer measurement, so every code stabilizer that touches a seam
+        qubit is randomised (in X it anticommutes with the X-plaquettes, in Z
+        it randomises their X values). The codes are therefore no longer in the
+        codespace afterwards, and `logical_measurement` parity alignment is not
+        expected to survive the split. Restoring a valid patch would need the
+        post-split rounds to redefine the stabilizers adjacent to the seam, as
+        real lattice surgery does. Only the smooth merge, whose split basis
+        matches its readout basis, stays aligned by construction.
+        """
+        creg = ClassicalRegister(2 * self.merge_ancillas, "round_0_split_bit")
+        merged.add_register(creg)
+
+        qubits = [code_a[a_idx] for a_idx, _ in self.merge_pairs]
+        qubits += [code_b[b_idx] for _, b_idx in self.merge_pairs]
+
+        if self._split_basis == "x":
+            merged.h(qubits)
+        for k, q in enumerate(qubits):
+            merged.measure(q, creg[k])
+            if self._resets:
+                merged.reset(q)
+
+    def _build_merged_circuit(self, log):
+        """Compose the two codes, merge, run T rounds of syndrome measurement
+        on the merged patch, split, then merge back for T rounds.
+        """
+        combined, code_a, code_b = self._compose_merged_circuit(log)
+        n = self._merged_rounds
+
+        # initial merge round: the joint parity measurement itself
+        self._merge_round(combined, code_a, code_b, 0)
+
+        # T rounds of full syndrome measurement while merged
+        for t in range(n):
+            self._merged_syndrome_round(combined, code_a, code_b, t, t + 1)
+
+        self._split_round(combined, code_a, code_b)
+
+        # merge back for a further T rounds
+        for t in range(n):
+            self._merged_syndrome_round(combined, code_a, code_b, t + n, t + n + 1)
+
+        return combined
+
+
+class RoughSplitMergeCircuit(_SplitMergeMixin, RoughMergeCircuit):
+    """Two distance-d rotated surface codes side by side, merged (X_L X_L),
+    split apart, then merged back together.
+
+    Builds its own pair of codes from `d`/`T`/`basis`, like
+    :class:`RoughMergeCircuit`. The split measures the facing seam data qubits
+    in the X basis; T rounds of full syndrome measurement run before it and
+    again after it. Inherits the merged readout and `logical_measurement`.
+    """
+
+    _split_basis = "x"
+    _other_prefix = "right_"
+
+    def __init__(self, d, T, basis="z", resets=True, is_final=True, flip=None):
+        # T rounds of full syndrome measurement before the split and again
+        # after it. Set before super().__init__, which builds the circuits and
+        # reads this back.
+        self._merged_rounds = T
+        super().__init__(d, T, basis=basis, resets=resets, is_final=is_final,
+                         flip=flip)
+
+
+class SmoothSplitMergeCircuit(_SplitMergeMixin, SmoothMergeCircuit):
+    """Two distance-d rotated surface codes stacked vertically, merged
+    (Z_L Z_L), split apart, then merged back together.
+
+    Builds its own pair of codes from `d`/`T`/`basis`, like
+    :class:`SmoothMergeCircuit`. The split measures the facing seam data qubits
+    in the Z basis; T rounds of full syndrome measurement run before it and
+    again after it. Inherits the merged readout and `logical_measurement`.
+    """
+
+    _split_basis = "z"
+    _other_prefix = "lower_"
+
+    def __init__(self, d, T, basis="z", resets=True, is_final=True, flip=None):
+        # T rounds of full syndrome measurement before the split and again
+        # after it. Set before super().__init__, which builds the circuits and
+        # reads this back.
+        self._merged_rounds = T
+        super().__init__(d, T, basis=basis, resets=resets, is_final=is_final,
+                         flip=flip)
 
 
 
