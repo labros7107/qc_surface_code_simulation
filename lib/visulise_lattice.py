@@ -1,518 +1,493 @@
 """
-Provides a function to visualize the lattice structure of an unrotated
-surface code given a stim.Circuit (or parsed qubit/ancilla metadata).
+Lattice visualiser for surface-code circuits.
+
+Draws the qubit lattice behind a stim circuit: data qubits, X/Z stabiliser
+ancillas, the stabiliser plaquettes they measure, the CX couplings between
+them, deterministically injected errors (X_ERROR/Z_ERROR/DEPOLARIZE of
+probability 1), the qubits a lattice-surgery split detaches (the ``I`` lines
+the split circuits carry) and the logical observables.
+
+Both code layouts are supported and auto-detected:
+
+* **unrotated** - data sit on every site with ``x + y`` even, each ancilla
+  couples the four data at compass offsets, so its plaquette is a diamond;
+* **rotated** - data sit on a single parity sublattice, each ancilla couples
+  the four data diagonally around it, so its plaquette is a square.
+
+The couplings decide when the geometry is ambiguous: an ancilla whose data
+offsets are all ``(|dx|, |dy|) == (1, 1)`` is a rotated check, one whose
+offsets are ``(1, 0)`` / ``(0, 1)`` is an unrotated check.
+
+Public entry point: :func:`plot_surface_code`.
 """
 
+from __future__ import annotations
+
+import os
 import re
-import matplotlib.pyplot as plt
+from dataclasses import dataclass, field
+
 import matplotlib.patches as mpatches
-from matplotlib.patches import Polygon
-from matplotlib.lines import Line2D
+import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.lines import Line2D
+from matplotlib.patches import FancyBboxPatch, Polygon
 
-# ── helpers ──────────────────────────────────────────────────────────────────
+__all__ = ["plot_surface_code", "parse_circuit", "Lattice"]
 
-def _parse_circuit(circuit, basis: str = "Z") -> dict:
+
+# ── colours ───────────────────────────────────────────────────────────────────
+
+COL = dict(
+    x_face="#B5D4F4",   # light blue - X plaquettes
+    x_edge="#378ADD",
+    z_face="#9FE1CB",   # light teal - Z plaquettes
+    z_edge="#1D9E75",
+    data="white",
+    data_ec="#444441",
+    x_anc="#E6F1FB",
+    x_anc_ec="#378ADD",
+    z_anc="#E1F5EE",
+    z_anc_ec="#1D9E75",
+    err_x="#F7C1C1",
+    err_x_ec="#A32D2D",
+    err_z="#C0DD97",
+    err_z_ec="#3B6D11",
+    coupling="#888780",
+    seam="#FF28E6",
+    obs=("#A32D2D", "#2D5AA3", "#8B2DA3", "#2DA38B"),
+)
+
+
+# ── parsing ───────────────────────────────────────────────────────────────────
+
+@dataclass
+class Lattice:
+    """Everything the plot needs, extracted from a stim circuit."""
+
+    coords: dict[int, tuple[float, float]] = field(default_factory=dict)
+    data: list[int] = field(default_factory=list)
+    x_ancillas: list[int] = field(default_factory=list)
+    z_ancillas: list[int] = field(default_factory=list)
+    coupled: dict[int, list[int]] = field(default_factory=dict)
+    x_errors: set[int] = field(default_factory=set)
+    z_errors: set[int] = field(default_factory=set)
+    observables: dict[int, list[int]] = field(default_factory=dict)
+    obs_basis: dict[int, str] = field(default_factory=dict)
+    seam: set[int] = field(default_factory=set)
+    layout: str = "unrotated"
+
+    @property
+    def ancillas(self) -> list[int]:
+        return self.x_ancillas + self.z_ancillas
+
+    def title(self) -> str:
+        return f"{self.layout.capitalize()} Surface Code Lattice"
+
+
+def _load_circuit(circuit):
+    """Accept a stim.Circuit, a path to a .stim file, or circuit text."""
+    import stim
+
+    if isinstance(circuit, stim.Circuit):
+        return circuit
+    if isinstance(circuit, (str, os.PathLike)):
+        path = os.fspath(circuit)
+        if os.path.exists(path):
+            return stim.Circuit.from_file(path)
+        return stim.Circuit(path)          # treat it as circuit text
+    raise TypeError(f"cannot read a circuit from {type(circuit).__name__}")
+
+
+def _qubit_coords(circuit) -> dict[int, tuple[float, float]]:
+    """{qubit: (x, y)} from the circuit's QUBIT_COORDS declarations."""
+    try:
+        raw = circuit.get_final_qubit_coordinates()
+    except AttributeError:                  # very old stim: parse the text
+        raw = {}
+        for m in re.finditer(r"QUBIT_COORDS\(([-\d.]+),\s*([-\d.]+)\)([\d\s]*)",
+                             str(circuit)):
+            for q in map(int, m.group(3).split()):
+                raw[q] = (float(m.group(1)), float(m.group(2)))
+    return {int(q): (float(xy[0]), float(xy[1])) for q, xy in raw.items()}
+
+
+def parse_circuit(circuit) -> Lattice:
+    """Extract the lattice structure of a surface-code stim circuit.
+
+    Ancillas are the qubits that are reset-and-measured (``MR``/``MRX``/
+    ``MRZ``).  A circuit with no such resets - a Qiskit-style export, say -
+    is read the other way round: its trailing block of measurements holds the
+    data qubits and everything else is an ancilla.  Remaining qubits that
+    carry coordinates are data, including qubits that appear only in ``I``
+    lines, which the lattice-surgery circuits use to mark detached seam
+    qubits.
+
+    Ancilla type comes from whichever signal the circuit provides: ``H``
+    targets, X-basis (``MX``/``MRX``) measurements, or appearing as the
+    control of a data coupling.  Data-to-ancilla couplings are collected from
+    the ``CX`` pairs of every round, so a split circuit shows the full extent
+    of each check across all of its phases.
     """
-    Extract qubit coordinates, ancilla assignments, errors, and the
-    logical observable from a stim.Circuit.
+    circuit = _load_circuit(circuit)
+    coords = _qubit_coords(circuit)
 
-    Returns a dict with:
-        coords          : {qubit_index: (x, y)}
-        data_qubits     : set of qubit indices
-        x_ancillas      : set of qubit indices (X stabilizer ancillas)
-        z_ancillas      : set of qubit indices (Z stabilizer ancillas)
-        x_errors        : set of qubit indices with injected X errors
-        z_errors        : set of qubit indices with injected Z errors
-        observable      : list of qubit indices in the logical observable
-        cx_pairs        : list of (control, target) pairs (for coupling edges)
-        reset_qubit     : list of identity operators on qubits to indicate splits
-    """
-    circuit_str = str(circuit)
-
-    # ── qubit coordinates ─────────────────────────────────────────────────
-    coords: dict[int, tuple[float, float]] = {}
-    for m in re.finditer(r"QUBIT_COORDS\(([\d.]+),\s*([\d.]+)\)\s+([\d,\s]+)", circuit_str):
-        x, y = float(m.group(1)), float(m.group(2))
-        for q in map(int, re.split(r"[\s,]+", m.group(3).strip())):
-            coords[q] = (x, y)
-
-    # ── classify qubits from circuit instructions ─────────────────────────
-    # Ancillas are reset-measured (MR) each round.
-    # Among ancillas, X-type are bracketed by H gates; Z-type are not.
-    # Data qubits are everything that is never MR-measured.
-    #
-    # Strategy:
-    #   1. Collect all qubits that appear in any MR instruction → ancillas.
-    #   2. Collect all qubits that appear in any H instruction → h_targets.
-    #   3. X ancillas = ancillas ∩ h_targets
-    #   4. Z ancillas = ancillas − x_ancillas
-    #   5. Data qubits = all coords − ancillas
-
-    mr_measured: set[int] = set()
+    mr: set[int] = set()
     h_targets: set[int] = set()
-    rx_targets: set[int] = set()
-    rz_targets: set[int] = set()
-
-
-    for m in re.finditer(r"^I\s+([\d\s]+)", circuit_str, re.MULTILINE):
-        rz_targets.update(map(int, m.group(1).split()))
-
-    for m in re.finditer(r"^MR\s+([\d\s]+)", circuit_str, re.MULTILINE):
-        mr_measured.update(map(int, m.group(1).split()))
-
-    for m in re.finditer(r"^H\s+([\d\s]+)", circuit_str, re.MULTILINE):
-        h_targets.update(map(int, m.group(1).split()))
-
-    reset_qubits = (rx_targets | rz_targets)
-    mr_measured = mr_measured - reset_qubits
-    x_ancillas:  set[int] = (mr_measured & h_targets)
-    z_ancillas:  set[int] = (mr_measured - x_ancillas)
-    data_qubits: set[int] = (set(coords) - mr_measured - reset_qubits)
-
-
-    # ── injected errors ───────────────────────────────────────────────────
+    x_measured: set[int] = set()
+    trailing: set[int] = set()      # qubits of the last run of measurements
+    in_readout = False              # ... which a following measurement extends
+    identity: set[int] = set()
     x_errors: set[int] = set()
     z_errors: set[int] = set()
-    for m in re.finditer(r"X_ERROR\(1\)\s+([\d\s]+)", circuit_str):
-        x_errors.update(map(int, m.group(1).split()))
-    for m in re.finditer(r"Z_ERROR\(1\)\s+([\d\s]+)", circuit_str):
-        z_errors.update(map(int, m.group(1).split()))
+    coupled_pairs: list[tuple[int, int]] = []
+    record: list[tuple[int, str]] = []       # (qubit, measurement basis)
+    observables: dict[int, list[int]] = {}
+    obs_basis: dict[int, str] = {}
 
-    # ── logical observable ────────────────────────────────────────────────
-    # OBSERVABLE_INCLUDE(k) rec[-i] ... — rec offsets index into the
-    # accumulated measurement record at that point (not just the nearest M).
-    # Returns dict {observable_index: [qubit_indices]}
-    observable_qubits: dict[int, list[int]] = {}
+    for inst in circuit.flattened():
+        name = inst.name
+        args = inst.gate_args_copy()
+        if name == "OBSERVABLE_INCLUDE":
+            obs_idx = int(args[0]) if args else 0
+            for t in inst.targets_copy():
+                # stim stores measurement-record offsets as negative ints (rec[-1] -> -1)
+                if t.is_measurement_record_target and t.value >= -len(record):
+                    q, basis = record[t.value]
+                    observables.setdefault(obs_idx, []).append(q)
+                    obs_basis.setdefault(obs_idx, basis)
+            continue
+        targets = [t for t in inst.targets_copy() if not t.is_measurement_record_target]
+        qubits = [int(t.value) for t in targets]
+        if name.startswith("MR"):
+            mr.update(qubits)
+        if name.startswith("M"):
+            basis = "X" if "X" in name else ("Y" if "Y" in name else "Z")
+            record.extend((q, basis) for q in qubits)
+            if basis == "X":
+                x_measured.update(qubits)
+            if not in_readout:      # a new readout block replaces the old one
+                trailing.clear()
+            trailing.update(qubits)
+            in_readout = True
+        elif name != "TICK":        # gates and annotations end a readout block
+            in_readout = False
+        if name == "H":
+            h_targets.update(qubits)
+        elif name == "I":
+            identity.update(qubits)
+        elif name in ("X_ERROR", "Z_ERROR", "DEPOLARIZE1", "DEPOLARIZE2"):
+            if args and args[0] >= 1.0:       # deterministic injection
+                (x_errors if name == "X_ERROR" else z_errors).update(qubits)
+                if name == "DEPOLARIZE2":
+                    z_errors.update(qubits)
+        elif name in ("CX", "CNOT"):
+            coupled_pairs.extend(zip(qubits[0::2], qubits[1::2]))
 
-    meas_record: list[int] = []  # qubit indices in measurement order
-    for m in re.finditer(
-        r"^(M|MX)\s+([\d\s]+)|OBSERVABLE_INCLUDE\((\d+)\)(.*)",
-        circuit_str, re.MULTILINE,
-    ):
-        if m.group(1):   # M or MX instruction
-            qubits = list(map(int, m.group(2).split()))
-            meas_record.extend(qubits)
-        else:            # OBSERVABLE_INCLUDE(k) rec[-i] ...
-            obs_idx = int(m.group(3))
-            obs_str = m.group(4)
-            indices = [int(x) for x in re.findall(r"rec\[-(\d+)\]", obs_str)]
-            qubits_for_obs: list[int] = []
-            for idx in indices:
-                qi = len(meas_record) - idx  # rec[-1] = last, rec[-2] = second-last, ...
-                if 0 <= qi < len(meas_record):
-                    qubits_for_obs.append(meas_record[qi])
-            observable_qubits.setdefault(obs_idx, []).extend(qubits_for_obs)
+    if mr:
+        ancillas = set(mr)
+        data_qs = {q for q in coords if q not in ancillas}
+    else:
+        # no resets anywhere (Qiskit-style exports): the lattice is read out
+        # last, so the trailing run of measurements holds the data qubits
+        data_qs = trailing & set(coords)
+        ancillas = {q for q in coords if q not in data_qs}
+    controls = {a for a, _ in coupled_pairs}
+    x_ancillas = {q for q in ancillas
+                  if q in h_targets or q in x_measured or q in controls}
+    z_ancillas = {q for q in ancillas if q not in x_ancillas}
+    data = [q for q in coords if q in data_qs]
 
-    # ── CX pairs (for drawing coupling edges) ────────────────────────────
-    cx_pairs: list[tuple[int, int]] = []
-    for m in re.finditer(r"^CX\s+([\d\s]+)", circuit_str, re.MULTILINE):
-        nums = list(map(int, m.group(1).split()))
-        for i in range(0, len(nums) - 1, 2):
-            cx_pairs.append((nums[i], nums[i + 1]))
+    coupled: dict[int, list[int]] = {}
+    for a, b in coupled_pairs:
+        if a in ancillas and b not in ancillas:
+            coupled.setdefault(a, [])
+            if b not in coupled[a]:
+                coupled[a].append(b)
+        elif b in ancillas and a not in ancillas:
+            coupled.setdefault(b, [])
+            if a not in coupled[b]:
+                coupled[b].append(a)
 
-    return dict(
+    lattice = Lattice(
         coords=coords,
-        data_qubits=data_qubits,
-        x_ancillas=x_ancillas,
-        z_ancillas=z_ancillas,
-        x_errors=x_errors,
-        z_errors=z_errors,
-        observable_qubits=observable_qubits,
-        cx_pairs=cx_pairs,
-        reset_qubits=reset_qubits
+        data=sorted(data, key=lambda q: (coords[q][1], coords[q][0])),
+        x_ancillas=sorted(x_ancillas, key=lambda q: (coords[q][1], coords[q][0])),
+        z_ancillas=sorted(z_ancillas, key=lambda q: (coords[q][1], coords[q][0])),
+        coupled=coupled,
+        x_errors=x_errors & set(coords),
+        z_errors=z_errors & set(coords),
+        observables=observables,
+        obs_basis=obs_basis,
+        seam=identity & set(coords),
     )
+    lattice.layout = _detect_layout(lattice)
+    return lattice
 
 
-def _stabilizer_plaquettes(
-    coords, data_qubits, x_ancillas, z_ancillas
-) -> tuple[list, list]:
+def _detect_layout(lattice: Lattice) -> str:
+    """Rotated checks couple data diagonally, unrotated ones along an axis."""
+    diagonal = compass = 0
+    for anc, neighbours in lattice.coupled.items():
+        ax, ay = lattice.coords[anc]
+        for d in neighbours:
+            dx, dy = abs(lattice.coords[d][0] - ax), abs(lattice.coords[d][1] - ay)
+            if dx == dy:
+                diagonal += 1
+            elif dx == 0 or dy == 0:
+                compass += 1
+    if not lattice.coupled:
+        # no couplings to judge by: fall back on the data sublattice
+        parities = {(int(round(x)) % 2, int(round(y)) % 2)
+                    for x, y in (lattice.coords[q] for q in lattice.data)}
+        return "rotated" if len(parities) == 1 else "unrotated"
+    return "rotated" if diagonal > compass else "unrotated"
+
+
+# ── geometry helpers ──────────────────────────────────────────────────────────
+
+def _convex_hull(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Monotone-chain convex hull (counter-clockwise)."""
+    pts = sorted(set((round(float(x), 6), round(float(y), 6)) for x, y in points))
+    if len(pts) <= 2:
+        return pts
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: list[tuple[float, float]] = []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    upper: list[tuple[float, float]] = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _plaquette_polygon(
+    neighbours: list[tuple[float, float]], half_width: float = 0.22
+) -> list[tuple[float, float]] | None:
+    """The stabiliser patch of a check: the hull of its data qubits.
+
+    A weight-2 check sits on a patch boundary where its hull is degenerate, so
+    it is drawn as a sliver: the segment between its two data, thickened.
     """
-    For each ancilla find its neighbouring data qubits (within distance √2)
-    and return the convex hull of those + the ancilla as a plaquette polygon.
-
-    Returns (x_plaquettes, z_plaquettes) where each item is a list of (x,y)
-    corner points.
-    """
-    all_data = {q: coords[q] for q in data_qubits if q in coords}
-
-    def neighbours(anc_q, ancillas):
-        ax, ay = coords[anc_q]
-        nbrs = []
-        for dq, (dx, dy) in all_data.items():
-            dist = abs(dx - ax) + abs(dy - ay)
-            if dist <= 1.5:          # Manhattan distance ≤ 1 (touching)
-                nbrs.append((dx, dy))
-        return nbrs
-
-    def convex_hull_polygon(points):
-        """Simple gift-wrapping for ≤4 points; return ordered corners."""
-        if len(points) < 2:
-            return points
-        pts = np.array(points, dtype=float)
-        centre = pts.mean(axis=0)
-        angles = np.arctan2(pts[:, 1] - centre[1], pts[:, 0] - centre[0])
-        return pts[np.argsort(angles)].tolist()
-
-    x_plaquettes, z_plaquettes = [], []
-    for anc in x_ancillas:
-        if anc not in coords:
-            continue
-        nbrs = neighbours(anc, x_ancillas)
-        if nbrs:
-            x_plaquettes.append(convex_hull_polygon(nbrs))
-    for anc in z_ancillas:
-        if anc not in coords:
-            continue
-        nbrs = neighbours(anc, z_ancillas)
-        if nbrs:
-            z_plaquettes.append(convex_hull_polygon(nbrs))
-
-    return x_plaquettes, z_plaquettes
+    pts = [(float(x), float(y)) for x, y in neighbours]
+    if len(pts) >= 3:
+        return _convex_hull(pts)
+    if len(pts) == 2:
+        (x1, y1), (x2, y2) = pts
+        dx, dy = x2 - x1, y2 - y1
+        length = float(np.hypot(dx, dy))
+        if length == 0:
+            return None
+        nx, ny = -dy / length * half_width, dx / length * half_width
+        return [(x1 + nx, y1 + ny), (x2 + nx, y2 + ny),
+                (x2 - nx, y2 - ny), (x1 - nx, y1 - ny)]
+    return None
 
 
-# ── main function ─────────────────────────────────────────────────────────────
+# ── plotting ──────────────────────────────────────────────────────────────────
 
 def plot_surface_code(
     circuit,
     *,
-    title: str = "Unrotated Surface Code Lattice",
-    basis: str = "Z",
+    title: str | None = None,
+    basis: str | None = None,
     figsize: tuple[float, float] = (9, 9),
     show_qubit_labels: bool = True,
     show_couplings: bool = True,
     show_plaquettes: bool = True,
     show_observable: bool = True,
+    show_seam: bool = True,
     show_legend: bool = True,
-    save_path: str | None = None,
+    save_path: str | os.PathLike | None = None,
     dpi: int = 150,
+    close: bool = False,
 ) -> plt.Figure:
-    """
-    Plot the lattice structure of an unrotated surface code.
+    """Draw the lattice of a rotated or unrotated surface-code circuit.
 
     Parameters
     ----------
-    circuit : stim.Circuit
-        The surface code circuit to visualise.
-    title : str
-        Figure title.
-    figsize : (width, height)
-        Matplotlib figure size in inches.
-    show_qubit_labels : bool
-        Annotate each qubit with its index.
-    show_couplings : bool
-        Draw CX coupling edges between data and ancilla qubits.
-    show_plaquettes : bool
-        Shade X- and Z-stabilizer plaquettes.
-    show_observable : bool
-        Highlight the logical X observable on the data qubits.
-    show_legend : bool
-        Add a legend.
-    save_path : str or None
-        If given, save the figure to this path instead of (or as well as)
-        displaying it.
-    dpi : int
-        Resolution for saved figure.
+    circuit : stim.Circuit, str or os.PathLike
+        The circuit, a path to a ``.stim`` file, or circuit text.
+    title : str or None
+        Figure title; defaults to "<layout> Surface Code Lattice".
+    basis : str or None
+        Basis the observables are measured in, used for the legend. Detected
+        from the circuit if not given.
+    figsize, dpi : figure size and raster resolution for ``save_path``.
+    show_qubit_labels : annotate every qubit with its index.
+    show_couplings : draw the CX couplings between data and ancillas.
+    show_plaquettes : shade the X and Z stabiliser patches.
+    show_observable : draw each logical observable through its data qubits.
+    show_seam : highlight qubits a split detaches (``I`` lines).
+    show_legend : add the legend.
+    save_path : save the figure there as well as returning it.
+    close : close the figure before returning (handy in loops).
 
     Returns
     -------
     matplotlib.figure.Figure
     """
+    lattice = parse_circuit(circuit)
+    if not lattice.coords:
+        raise ValueError("the circuit declares no QUBIT_COORDS, nothing to draw")
 
-    info = _parse_circuit(circuit)
-    coords       = info["coords"]
-    data_qubits  = info["data_qubits"]
-    x_ancillas   = info["x_ancillas"]
-    z_ancillas   = info["z_ancillas"]
-    x_errors     = info["x_errors"]
-    z_errors     = info["z_errors"]
-    observable_qubits = info["observable_qubits"]
-    cx_pairs     = info["cx_pairs"]
-    reset_qubits = info["reset_qubits"]
-
-    if not coords:
-        raise ValueError("No QUBIT_COORDS found in the circuit string.")
-
-    # ── figure setup ──────────────────────────────────────────────────────
     fig, ax = plt.subplots(figsize=figsize)
     ax.set_aspect("equal")
-    ax.set_title(title, fontsize=14, fontweight="bold", pad=14)
+    ax.set_title(title or lattice.title(), fontsize=14, fontweight="bold", pad=14)
     ax.axis("off")
+    ax.invert_yaxis()                       # y grows downwards, as in stim
 
-    xs = [c[0] for c in coords.values()]
-    ys = [c[1] for c in coords.values()]
+    xs = [xy[0] for xy in lattice.coords.values()]
+    ys = [xy[1] for xy in lattice.coords.values()]
     margin = 0.7
     ax.set_xlim(min(xs) - margin, max(xs) + margin)
-    ax.set_ylim(min(ys) - margin, max(ys) + margin)
+    ax.set_ylim(max(ys) + margin, min(ys) - margin)
 
-    # Invert y so (0,0) is top-left (matching stim coordinate convention)
-    ax.invert_yaxis()
-
-    # ── colours ───────────────────────────────────────────────────────────
-    COL = dict(
-        x_face   = "#B5D4F4",   # light blue — X plaquettes
-        x_edge   = "#378ADD",
-        z_face   = "#9FE1CB",   # light teal — Z plaquettes
-        z_edge   = "#1D9E75",
-        data     = "white",
-        data_ec  = "#444441",
-        x_anc    = "#E6F1FB",
-        x_anc_ec = "#378ADD",
-        z_anc    = "#E1F5EE",
-        z_anc_ec = "#1D9E75",
-        err_x    = "#F7C1C1",
-        err_x_ec = "#A32D2D",
-        err_z    = "#C0DD97",
-        err_z_ec = "#3B6D11",
-        obs_0    = "#A32D2D",   # observable 0
-        obs_1    = "#2D5AA3",   # observable 1
-        obs_2    = "#8B2DA3",   # observable 2
-        obs_3    = "#2DA38B",   # observable 3
-        coupling = "#88878080",
-        reset    = "#FF28E680"
-    )
-
-    # ── plaquettes ────────────────────────────────────────────────────────
+    # stabiliser plaquettes ───────────────────────────────────────────────────
     if show_plaquettes:
-        x_plaqs, z_plaqs = _stabilizer_plaquettes(
-            coords, data_qubits, x_ancillas, z_ancillas
-        )
-        for verts in x_plaqs:
-            poly = Polygon(
-                verts, closed=True,
-                facecolor=COL["x_face"], edgecolor=COL["x_edge"],
-                linewidth=0.8, alpha=0.55, zorder=1,
-            )
-            ax.add_patch(poly)
-        for verts in z_plaqs:
-            poly = Polygon(
-                verts, closed=True,
-                facecolor=COL["z_face"], edgecolor=COL["z_edge"],
-                linewidth=0.8, alpha=0.55, zorder=1,
-            )
-            ax.add_patch(poly)
+        for ancillas, face, edge in (
+            (lattice.x_ancillas, COL["x_face"], COL["x_edge"]),
+            (lattice.z_ancillas, COL["z_face"], COL["z_edge"]),
+        ):
+            for anc in ancillas:
+                polygon = _plaquette_polygon(
+                    [lattice.coords[q] for q in lattice.coupled.get(anc, [])]
+                )
+                if polygon:
+                    ax.add_patch(Polygon(polygon, closed=True, facecolor=face,
+                                         edgecolor=edge, linewidth=0.8,
+                                         alpha=0.55, zorder=1))
 
-    # ── coupling edges ────────────────────────────────────────────────────
+    # CX couplings ────────────────────────────────────────────────────────────
     if show_couplings:
-        drawn = set()
-        for ctrl, tgt in cx_pairs:
-            key = frozenset({ctrl, tgt})
-            if key in drawn:
-                continue
-            drawn.add(key)
-            if ctrl not in coords or tgt not in coords:
-                continue
-            x1, y1 = coords[ctrl]
-            x2, y2 = coords[tgt]
-            ax.plot(
-                [x1, x2], [y1, y2],
-                color=COL["coupling"], linewidth=1.0, zorder=2, solid_capstyle="round"
-            )
+        for anc, neighbours in lattice.coupled.items():
+            ax_x, ax_y = lattice.coords[anc]
+            for q in neighbours:
+                qx, qy = lattice.coords[q]
+                ax.plot([ax_x, qx], [ax_y, qy], color=COL["coupling"],
+                        linewidth=0.9, alpha=0.55, zorder=2,
+                        solid_capstyle="round")
 
-    # ── logical observable bars ──────────────────────────────────────────
-    obs_color_keys = ["obs_0", "obs_1", "obs_2", "obs_3"]
-    if show_observable and observable_qubits:
-        for obs_idx, qubits in sorted(observable_qubits.items()):
-            obs_coords = [coords[q] for q in qubits if q in coords]
-            if not obs_coords:
+    # logical observables ─────────────────────────────────────────────────────
+    if show_observable:
+        for obs_idx, qubits in sorted(lattice.observables.items()):
+            points = [lattice.coords[q] for q in qubits if q in lattice.coords]
+            if len(points) < 2:
                 continue
-            obs_xs = [c[0] for c in obs_coords]
-            obs_ys = [c[1] for c in obs_coords]
-            color = COL["obs_0"] # COL.get(obs_color_keys[obs_idx] if obs_idx < len(obs_color_keys) else obs_color_keys[0], COL["obs_0"])
-            ax.plot(
-                obs_xs, obs_ys,
-                color=color, linewidth=3.5, linestyle="--",
-                zorder=3, alpha=0.8, solid_capstyle="round",
-            )
+            color = COL["obs"][obs_idx % len(COL["obs"])]
+            ax.plot([p[0] for p in points], [p[1] for p in points], color=color,
+                    linewidth=3.5, linestyle="--", zorder=3, alpha=0.85,
+                    solid_capstyle="round")
 
-    # ── qubit nodes ───────────────────────────────────────────────────────
-    node_r = 0.18   # radius for data circles
-    sq_h   = 0.17   # half-width for ancilla squares
-    dia_h  = 0.20   # half-diagonal for Z diamond
+    # qubits ──────────────────────────────────────────────────────────────────
+    node_r, sq_h, dia_h = 0.18, 0.17, 0.20
 
-    def _label(ax, q, x, y, color="black"):
+    def label(q, x, y, color="black"):
         if show_qubit_labels:
-            ax.text(
-                x, y, str(q),
-                ha="center", va="center",
-                fontsize=7, color=color, fontweight="bold", zorder=6,
-                fontfamily="monospace",
-            )
+            ax.text(x, y, str(q), ha="center", va="center", fontsize=7,
+                    color=color, fontweight="bold", zorder=6, fontfamily="monospace")
 
-    # data qubits
-    for q in data_qubits:
-        if q not in coords:
-            continue
-        x, y = coords[q]
-        has_x_err = q in x_errors
-        has_z_err = q in z_errors
-        fc = COL["err_x"] if has_x_err else (COL["err_z"] if has_z_err else COL["data"])
-        ec = COL["err_x_ec"] if has_x_err else (COL["err_z_ec"] if has_z_err else COL["data_ec"])
-        lw = 1.8 if (has_x_err or has_z_err) else 1.0
-        circle = plt.Circle(
-            (x, y), node_r,
-            facecolor=fc, edgecolor=ec, linewidth=lw, zorder=4
-        )
-        ax.add_patch(circle)
-        lc = COL["err_x_ec"] if has_x_err else (COL["err_z_ec"] if has_z_err else "black")
-        _label(ax, q, x, y, color=lc)
+    for q in lattice.data:
+        x, y = lattice.coords[q]
+        has_x, has_z = q in lattice.x_errors, q in lattice.z_errors
+        face = COL["err_x"] if has_x else (COL["err_z"] if has_z else COL["data"])
+        edge = COL["err_x_ec"] if has_x else (COL["err_z_ec"] if has_z else COL["data_ec"])
+        if show_seam and q in lattice.seam:
+            edge, lw = COL["seam"], 2.0
+        else:
+            lw = 1.8 if (has_x or has_z) else 1.0
+        ax.add_patch(plt.Circle((x, y), node_r, facecolor=face, edgecolor=edge,
+                                linewidth=lw, zorder=4))
+        label(q, x, y, color=COL["err_x_ec"] if has_x else
+              (COL["err_z_ec"] if has_z else "black"))
 
-    # # data qubits
-    # for q in reset_qubits:
-    #     if q not in coords:
-    #         continue
-    #     x, y = coords[q]
+    def diamond(x, y):
+        return [(x, y - dia_h), (x + dia_h, y), (x, y + dia_h), (x - dia_h, y)]
 
+    for ancillas, face, edge, glyph in (
+        (lattice.x_ancillas, COL["x_anc"], COL["x_anc_ec"], "square"),
+        (lattice.z_ancillas, COL["z_anc"], COL["z_anc_ec"], "diamond"),
+    ):
+        for q in ancillas:
+            x, y = lattice.coords[q]
+            if glyph == "square":
+                ax.add_patch(FancyBboxPatch((x - sq_h, y - sq_h), 2 * sq_h, 2 * sq_h,
+                                            boxstyle="square,pad=0", facecolor=face,
+                                            edgecolor=edge, linewidth=1.0, zorder=4))
+            else:
+                ax.add_patch(Polygon(diamond(x, y), closed=True, facecolor=face,
+                                     edgecolor=edge, linewidth=1.0, zorder=4))
+            label(q, x, y, color=edge)
 
-    #     fc = COL["reset"]
-    #     ec = COL["reset"]
-    #     lw = 0
-
-    #     circle = plt.Circle(
-    #         (x, y), node_r,
-    #         facecolor=fc, edgecolor=ec, linewidth=lw, zorder=4
-    #     )
-    #     ax.add_patch(circle)
-    #     lc = COL["err_x_ec"] if has_x_err else (COL["err_z_ec"] if has_z_err else "black")
-    #     _label(ax, q, x, y, color=lc)
-
-    # X ancilla qubits (squares)
-    for q in x_ancillas:
-        if q not in coords:
-            continue
-        x, y = coords[q]
-        sq = mpatches.FancyBboxPatch(
-            (x - sq_h, y - sq_h), 2 * sq_h, 2 * sq_h,
-            boxstyle="square,pad=0",
-            facecolor=COL["x_anc"], edgecolor=COL["x_anc_ec"],
-            linewidth=1.0, zorder=4,
-        )
-        ax.add_patch(sq)
-        _label(ax, q, x, y, color=COL["x_anc_ec"])
-
-    # Z ancilla qubits (diamonds)
-    for q in z_ancillas:
-        if q not in coords:
-            continue
-        x, y = coords[q]
-        diamond_verts = [(x, y - dia_h), (x + dia_h, y), (x, y + dia_h), (x - dia_h, y)]
-        dia = Polygon(
-            diamond_verts, closed=True,
-            facecolor=COL["z_anc"], edgecolor=COL["z_anc_ec"],
-            linewidth=1.0, zorder=4,
-        )
-        ax.add_patch(dia)
-        _label(ax, q, x, y, color=COL["z_anc_ec"])
-
-    # ── legend ────────────────────────────────────────────────────────────
+    # legend ──────────────────────────────────────────────────────────────────
     if show_legend:
         handles = [
-            Line2D([0], [0], marker="o", color="w",
-                   markerfacecolor=COL["data"], markeredgecolor=COL["data_ec"],
-                   markersize=11, label="Data qubit", markeredgewidth=1),
-            Line2D([0], [0], marker="s", color="w",
-                   markerfacecolor=COL["x_anc"], markeredgecolor=COL["x_anc_ec"],
-                   markersize=11, label="X ancilla", markeredgewidth=1),
-            Line2D([0], [0], marker="D", color="w",
-                   markerfacecolor=COL["z_anc"], markeredgecolor=COL["z_anc_ec"],
-                   markersize=11, label="Z ancilla", markeredgewidth=1),
+            Line2D([0], [0], marker="o", color="w", markerfacecolor=COL["data"],
+                   markeredgecolor=COL["data_ec"], markersize=11,
+                   label="Data qubit", markeredgewidth=1),
+            Line2D([0], [0], marker="s", color="w", markerfacecolor=COL["x_anc"],
+                   markeredgecolor=COL["x_anc_ec"], markersize=11,
+                   label="X ancilla", markeredgewidth=1),
+            Line2D([0], [0], marker="D", color="w", markerfacecolor=COL["z_anc"],
+                   markeredgecolor=COL["z_anc_ec"], markersize=11,
+                   label="Z ancilla", markeredgewidth=1),
             mpatches.Patch(facecolor=COL["x_face"], edgecolor=COL["x_edge"],
-                           label="X stabilizer"),
+                           label="X stabiliser"),
             mpatches.Patch(facecolor=COL["z_face"], edgecolor=COL["z_edge"],
-                           label="Z stabilizer"),
+                           label="Z stabiliser"),
         ]
-        if x_errors or z_errors:
-            handles.append(
-                Line2D([0], [0], marker="o", color="w",
-                       markerfacecolor=COL["err_x"], markeredgecolor=COL["err_x_ec"],
-                       markersize=11, label="X error", markeredgewidth=1.5)
-            )
-        if observable_qubits and show_observable:
-            for obs_idx in sorted(observable_qubits):
-                color = COL["obs_0"] # COL.get(obs_color_keys[obs_idx] if obs_idx < len(obs_color_keys) else obs_color_keys[0], COL["obs_0"])
-                handles.append(
-                    Line2D([0], [0], color=color, linewidth=2.5,
-                           linestyle="--", label=f"Logical observable {obs_idx}")
-                )
-        ax.legend(
-            handles=handles, loc="upper right",
-            fontsize=9, framealpha=0.92, edgecolor="#ccc",
-            bbox_to_anchor=(1.0, 1.0),
-        )
+        if lattice.x_errors or lattice.z_errors:
+            handles.append(Line2D([0], [0], marker="o", color="w",
+                                  markerfacecolor=COL["err_x"],
+                                  markeredgecolor=COL["err_x_ec"], markersize=11,
+                                  label="Injected error", markeredgewidth=1.5))
+        if show_seam and lattice.seam:
+            handles.append(Line2D([0], [0], marker="o", color="w",
+                                  markerfacecolor=COL["data"],
+                                  markeredgecolor=COL["seam"], markersize=11,
+                                  label="Split seam qubit", markeredgewidth=2))
+        if show_observable:
+            for obs_idx in sorted(lattice.observables):
+                obs_basis = basis or lattice.obs_basis.get(obs_idx, "Z")
+                handles.append(Line2D([0], [0], color=COL["obs"][obs_idx % len(COL["obs"])],
+                                      linewidth=2.5, linestyle="--",
+                                      label=f"Logical {obs_basis} observable {obs_idx}"))
+        ax.legend(handles=handles, loc="upper left", fontsize=9, framealpha=0.92,
+                  edgecolor="#ccc", bbox_to_anchor=(1.01, 1.0), borderaxespad=0.0)
 
-    # ── save / show ───────────────────────────────────────────────────────
     fig.tight_layout()
     if save_path:
-        fig.savefig(save_path, dpi=dpi, bbox_inches="tight")
-        print(f"Saved to {save_path}")
+        fig.savefig(os.fspath(save_path), dpi=dpi, bbox_inches="tight")
+        print(f"saved {save_path}")
     else:
         plt.show()
-
+    if close:
+        plt.close(fig)
     return fig
 
 
-# ── quick demo ────────────────────────────────────────────────────────────────
+# ── demo ──────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     try:
         import stim
-    except ImportError:
-        raise SystemExit("Install stim:  pip install stim")
+    except ImportError:                     # pragma: no cover
+        raise SystemExit("install stim first:  uv add stim")
 
-    surface_code = stim.Circuit("""
-QUBIT_COORDS(0, 0) 0
-QUBIT_COORDS(1, 0) 1
-QUBIT_COORDS(2, 0) 2
-QUBIT_COORDS(3, 0) 3
-QUBIT_COORDS(4, 0) 4
-QUBIT_COORDS(0, 1) 5
-QUBIT_COORDS(1, 1) 6
-QUBIT_COORDS(2, 1) 7
-QUBIT_COORDS(3, 1) 8
-QUBIT_COORDS(4, 1) 9
-QUBIT_COORDS(0, 2) 10
-QUBIT_COORDS(1, 2) 11
-QUBIT_COORDS(2, 2) 12
-QUBIT_COORDS(3, 2) 13
-QUBIT_COORDS(4, 2) 14
-QUBIT_COORDS(0, 3) 15
-QUBIT_COORDS(1, 3) 16
-QUBIT_COORDS(2, 3) 17
-QUBIT_COORDS(3, 3) 18
-QUBIT_COORDS(4, 3) 19
-QUBIT_COORDS(0, 4) 20
-QUBIT_COORDS(1, 4) 21
-QUBIT_COORDS(2, 4) 22
-QUBIT_COORDS(3, 4) 23
-QUBIT_COORDS(4, 4) 24
-R 0 2 4 6 8 10 12 14 16 18 20 22 24 1 3 5 7 9 11 13 15 17 19 21 23
-TICK
-X_ERROR(1) 20 22 24
-TICK
-H 1 3 11 13 21 23
-TICK
-CX 1 2 11 12 21 22 3 4 13 14 23 24 6 5 16 15 8 7 18 17
-TICK
-CX 1 6 11 16 3 8 13 18 10 5 20 15 12 7 22 17 14 9 24 19
-TICK
-CX 11 6 21 16 13 8 23 18 0 5 10 15 2 7 12 17 4 9 14 19
-TICK
-CX 1 0 11 10 21 20 3 2 13 12 23 22 6 7 16 17 8 9 18 19
-TICK
-H 1 3 11 13 21 23
-TICK
-MR 1 3 5 7 9 11 13 15 17 19 21 23
-TICK
-MRZ 0 1 2
-MRX 3 4 5
-I 0 1
-I 3
-M 0 2 4 6 8 10 12 14 16 18 20 22 24
-OBSERVABLE_INCLUDE(0) rec[-11] rec[-12] rec[-13]
-""")
-
-    plot_surface_code(
-        surface_code,
-        title="Distance-5 Unrotated Surface Code",
-        save_path="surface_code_lattice.png",
-    )
+    for name, distance in (("rotated", 3), ("unrotated", 3)):
+        demo = stim.Circuit.generated(
+            f"surface_code:{name}_memory_z", distance=distance, rounds=2,
+            after_clifford_depolarization=0.0,
+        )
+        plot_surface_code(
+            demo,
+            title=f"Distance-{distance} {name.capitalize()} Surface Code",
+            save_path=f"img/lattice_{name}_d{distance}.png",
+        )
