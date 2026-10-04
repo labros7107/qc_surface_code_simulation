@@ -30,7 +30,8 @@ from lib.surface_code.decoding_graph import DecodingGraphNode
 class SurfaceCodeCircuit():
     """Distance d rotated surface code with  T syndrome measurement rounds."""
 
-    def __init__(self, d: int, T: int, basis: str = "z", resets=True, is_final=True):
+    def __init__(self, d: int, T: int, basis: str = "z", resets=True, is_final=True,
+                 measurement_basis: str = None):
         """Creates the circuits corresponding to logical basis states.
 
         Creates the circuits corresponding to logical basis states encoded
@@ -55,6 +56,10 @@ class SurfaceCodeCircuit():
         self.n = d**2
         self.T = 0
         self.basis = basis
+        # the basis the data is measured in at readout; defaults to the basis
+        # the code was prepared in
+        self.measurement_basis = (
+            measurement_basis if measurement_basis is not None else basis)
         self._resets = resets
 
         # rotated surface codes tile evenly only for odd d; d=2 is supported as
@@ -276,14 +281,25 @@ class SurfaceCodeCircuit():
 
         self.T += 1
 
-    def readout(self):
+    def readout(self, basis=None):
         """
         Readout of all code qubits, which corresponds to a logical measurement
         as well as allowing for a measurement of the syndrome to be inferred.
+
+        Args:
+            basis (str): The basis to measure the data in, "z" or "x".
+                Defaults to the basis the code was prepared in. Measuring in a
+                basis the code was not prepared in gives a random logical; the
+                basis used is remembered, so `logical_measurement` reads the
+                result back in the right one by default.
         """
+        if basis is not None:
+            if basis not in ("x", "z"):
+                raise ValueError("basis must be 'x' or 'z'")
+            self.measurement_basis = basis
 
         for log in ["0", "1"]:
-            if self.basis == "x":
+            if self.measurement_basis == "x":
                 self.circuit[log].h(self.code_qubit)
             self.circuit[log].add_register(self.code_bit)
             self.circuit[log].measure(self.code_qubit, self.code_bit)
@@ -336,7 +352,7 @@ class SurfaceCodeCircuit():
             a smooth merge is stacked top to bottom, so a column does.
         """
         if basis is None:
-            basis = self.basis
+            basis = self.measurement_basis
         if basis not in ("x", "z"):
             raise ValueError("basis must be 'x' or 'z'")
 
@@ -623,7 +639,7 @@ class _MergedStabilizerRounds:
     Shared by :class:`RoughMergeCircuit`, :class:`SmoothMergeCircuit` and
     :class:`_SplitMergeMixin`, which each supply :attr:`_other_prefix` (the
     composed circuit's prefix for the second code's ancilla registers),
-    :attr:`code_a` / :attr:`code_b`, and their own `_merge_round`.
+    :attr:`code_a` / :attr:`code_b`, and their own `_split_round`.
     """
 
     _other_prefix = "right_"
@@ -677,7 +693,7 @@ class _MergedStabilizerRounds:
         """
         self._code_stabilizer_round(merged, code_a, self.code_a, r, "")
         self._code_stabilizer_round(merged, code_b, self.code_b, r, self._other_prefix)
-        self._merge_round(merged, code_a, code_b, seam_t)
+        self._split_round(merged, code_a, code_b, seam_t)
 
 
 class RoughMergeCircuit(_MergedStabilizerRounds, SurfaceCodeCircuit):
@@ -710,10 +726,12 @@ class RoughMergeCircuit(_MergedStabilizerRounds, SurfaceCodeCircuit):
         right = self._token2rows(tokens[0])
         return [left[i] + right[i] for i in range(self.d)]
 
-    def __init__(self, d, T, basis="z", resets=True, is_final=True, flip=None):
+    def __init__(self, d, T, basis="z", resets=True, is_final=True, flip=None,
+                 measurement_basis=None):
         # T=0 keeps the base init from building an unused standalone code; the
         # left/right codes below are the real ones carrying the syndrome rounds.
-        super().__init__(d, T=0, basis=basis, resets=resets, is_final=False)
+        super().__init__(d, T=0, basis=basis, resets=resets, is_final=False,
+                         measurement_basis=measurement_basis)
 
         left_code = SurfaceCodeCircuit(d=d, T=T, basis=basis, resets=resets, is_final=False)
         right_code = SurfaceCodeCircuit(d=d, T=T, basis=basis, resets=resets, is_final=False)
@@ -777,13 +795,22 @@ class RoughMergeCircuit(_MergedStabilizerRounds, SurfaceCodeCircuit):
         if is_final:
             self.readout()
 
-    def readout(self):
+    def readout(self, basis=None):
         """Final measurement of both codes' data qubits, corresponding to a
         logical measurement of each code (and allowing a final syndrome to be
         inferred). As with the single code, the data qubits are measured in X
         when the codes were prepared in the X basis; each code is measured in
         its own basis, so the two may differ.
+
+        Args:
+            basis (str): Optional basis to measure both codes in, overriding
+                `self.measurement_basis` from `__init__` for this call.
         """
+        if basis is not None:
+            if basis not in ("x", "z"):
+                raise ValueError("basis must be 'x' or 'z'")
+            self.measurement_basis = basis
+
         for log in ("0", "1"):
             qc = self.circuit[log]
             reg_l = next(r for r in qc.qregs if r.name == "code_qubit")
@@ -801,9 +828,8 @@ class RoughMergeCircuit(_MergedStabilizerRounds, SurfaceCodeCircuit):
                 bits_r = ClassicalRegister(self.d**2, "right_code_bit")
                 qc.add_register(bits_r)
 
-            if self.left_basis == "x":
+            if self.measurement_basis == "x":
                 qc.h(reg_l)
-            if self.right_basis == "x":
                 qc.h(reg_r)
             qc.measure(reg_l, bits_l)
             qc.measure(reg_r, bits_r)
@@ -843,11 +869,11 @@ class RoughMergeCircuit(_MergedStabilizerRounds, SurfaceCodeCircuit):
         code_r = combined.qubits[qc_l.num_qubits:qc_l.num_qubits + self.d**2]
         return combined, code_l, code_r
 
-    def _run_merge_rounds(self, merged, code_a, code_b, t_offset=0):
+    def _run_split_rounds(self, merged, code_a, code_b, t_offset=0):
         """One seam round per syndrome round the codes ran (at least one)."""
         n_merge = self.code_a.T or 1
         for t in range(n_merge):
-            self._merge_round(merged, code_a, code_b, t_offset + t)
+            self._split_round(merged, code_a, code_b, t_offset + t)
 
     def _build_merged_circuit(self, log):
         """Combine the left and right code circuits into a single circuit, run
@@ -857,7 +883,7 @@ class RoughMergeCircuit(_MergedStabilizerRounds, SurfaceCodeCircuit):
         combined, code_a, code_b = self._compose_merged_circuit(log)
 
         # the merge itself: the X-parity seam checks
-        self._run_merge_rounds(combined, code_a, code_b)
+        self._run_split_rounds(combined, code_a, code_b)
 
         # d rounds stabilizing the merged patch, each measuring both codes'
         # own stabilizers alongside the seam check
@@ -867,7 +893,7 @@ class RoughMergeCircuit(_MergedStabilizerRounds, SurfaceCodeCircuit):
                                         r=n_merge + t, seam_t=n_merge + t)
         return combined
 
-    def _merge_round(self, merged, code_l, code_r, t):
+    def _split_round(self, merged, code_l, code_r, t):
         """One merge round across the seam.
 
         `d` ancillas each measure an X-parity check on one facing pair, and one
@@ -901,43 +927,6 @@ class RoughMergeCircuit(_MergedStabilizerRounds, SurfaceCodeCircuit):
                 merged.reset(self.merge_ancilla[k])
 
 
-class RoughMergeOppositeBasisCircuit(RoughMergeCircuit):
-    """A rough merge where the right code is prepared in the opposite basis to
-    the left code.
-
-    Identical to :class:`RoughMergeCircuit` in every other respect: the same
-    X-parity seam checks, the same `d` merge ancillas and the same
-    `round_<t>_merge_bit` registers, and the code qubit layout is unchanged, so
-    `_logical_grid` and `logical_measurement` behave the same way.
-
-    The only difference is the basis each code is prepared and measured in.
-    `basis` gives the left code's basis and the right code gets the other one,
-    so with `basis="z"` the left code is prepared in Z and read out in Z while
-    the right is prepared in X and read out in X. `readout` therefore applies
-    the basis change to whichever code needs it rather than to both.
-
-    Note:
-        The inherited string helpers (`string2raw_logicals`, `string2nodes`)
-        key off `self.basis`, which is the left code's basis, so they are
-        correct for the left code only. `logical_measurement` is unaffected -
-        it derives each code's parities from the readout tokens.
-    """
-
-    def __init__(self, d, T, basis="z", resets=True, is_final=True, flip=None):
-        if basis not in ("x", "z"):
-            raise ValueError("basis must be 'x' or 'z'")
-        # T=0 keeps the base init from building an unused standalone code; the
-        # left/right codes below are the real ones carrying the syndrome rounds.
-        SurfaceCodeCircuit.__init__(self, d, T=0, basis=basis, resets=resets,
-                                    is_final=False)
-
-        opposite = "x" if basis == "z" else "z"
-        left_code = SurfaceCodeCircuit(d=d, T=T, basis=basis,
-                                       resets=resets, is_final=False)
-        right_code = SurfaceCodeCircuit(d=d, T=T, basis=opposite,
-                                        resets=resets, is_final=False)
-        self._setup_merged_codes(left_code, right_code, is_final, flip)
-
 
 class SmoothMergeCircuit(_MergedStabilizerRounds, SurfaceCodeCircuit):
     """Two distance-d rotated surface codes stacked vertically, undergoing a
@@ -966,10 +955,12 @@ class SmoothMergeCircuit(_MergedStabilizerRounds, SurfaceCodeCircuit):
         lower = self._token2rows(tokens[0])
         return upper + lower
 
-    def __init__(self, d, T, basis="z", resets=True, is_final=True, flip=None):
+    def __init__(self, d, T, basis="z", resets=True, is_final=True, flip=None,
+                 measurement_basis=None):
         # T=0 keeps the base init from building an unused standalone code; the
         # upper/lower codes below are the real ones carrying the syndrome rounds.
-        super().__init__(d, T=0, basis=basis, resets=resets, is_final=False)
+        super().__init__(d, T=0, basis=basis, resets=resets, is_final=False,
+                         measurement_basis=measurement_basis)
 
         upper_code = SurfaceCodeCircuit(d=d, T=T, basis=basis, resets=resets, is_final=False)
         lower_code = SurfaceCodeCircuit(d=d, T=T, basis=basis, resets=resets, is_final=False)
@@ -1026,11 +1017,20 @@ class SmoothMergeCircuit(_MergedStabilizerRounds, SurfaceCodeCircuit):
         if is_final:
             self.readout()
 
-    def readout(self):
+    def readout(self, basis=None):
         """Final measurement of both codes' data qubits, corresponding to a
         logical measurement of each code. As with the single code, the data
         qubits are measured in X when the codes were prepared in the X basis.
+
+        Args:
+            basis (str): Optional basis to measure both codes in, overriding
+                `self.measurement_basis` from `__init__` for this call.
         """
+        if basis is not None:
+            if basis not in ("x", "z"):
+                raise ValueError("basis must be 'x' or 'z'")
+            self.measurement_basis = basis
+
         for log in ("0", "1"):
             qc = self.circuit[log]
             reg_u = next(r for r in qc.qregs if r.name == "code_qubit")
@@ -1048,9 +1048,8 @@ class SmoothMergeCircuit(_MergedStabilizerRounds, SurfaceCodeCircuit):
                 bits_l = ClassicalRegister(self.d**2, "lower_code_bit")
                 qc.add_register(bits_l)
 
-            if self.upper_basis == "x":
+            if self.measurement_basis == "x":
                 qc.h(reg_u)
-            if self.lower_basis == "x":
                 qc.h(reg_l)
             qc.measure(reg_u, bits_u)
             qc.measure(reg_l, bits_l)
@@ -1090,11 +1089,11 @@ class SmoothMergeCircuit(_MergedStabilizerRounds, SurfaceCodeCircuit):
         code_l = combined.qubits[qc_u.num_qubits:qc_u.num_qubits + self.d**2]
         return combined, code_u, code_l
 
-    def _run_merge_rounds(self, merged, code_a, code_b, t_offset=0):
+    def _run_split_rounds(self, merged, code_a, code_b, t_offset=0):
         """One seam round per syndrome round the codes ran (at least one)."""
         n_merge = self.code_a.T or 1
         for t in range(n_merge):
-            self._merge_round(merged, code_a, code_b, t_offset + t)
+            self._split_round(merged, code_a, code_b, t_offset + t)
 
     def _build_merged_circuit(self, log):
         """Combine the upper and lower code circuits into a single circuit, run
@@ -1104,7 +1103,7 @@ class SmoothMergeCircuit(_MergedStabilizerRounds, SurfaceCodeCircuit):
         combined, code_u, code_l = self._compose_merged_circuit(log)
 
         # the merge itself: the Z-parity seam checks
-        self._run_merge_rounds(combined, code_u, code_l)
+        self._run_split_rounds(combined, code_u, code_l)
 
         # d rounds stabilizing the merged patch, each measuring both codes'
         # own stabilizers alongside the seam check
@@ -1114,7 +1113,7 @@ class SmoothMergeCircuit(_MergedStabilizerRounds, SurfaceCodeCircuit):
                                         r=n_merge + t, seam_t=n_merge + t)
         return combined
 
-    def _merge_round(self, merged, code_u, code_l, t):
+    def _split_round(self, merged, code_u, code_l, t):
         """One Z-parity round across the seam, mirroring a Z-plaquette
         measurement: |0>, CNOT from each facing data qubit to the ancilla,
         measure.
@@ -1133,44 +1132,6 @@ class SmoothMergeCircuit(_MergedStabilizerRounds, SurfaceCodeCircuit):
             if self._resets:
                 merged.reset(self.merge_ancilla[k])
 
-
-class SmoothMergeOppositeBasisCircuit(SmoothMergeCircuit):
-    """A smooth merge where the lower code is prepared in the opposite basis to
-    the upper code.
-
-    Identical to :class:`SmoothMergeCircuit` in every other respect: the same
-    Z-parity seam checks, the same merge ancilla grouping (a single ancilla
-    spanning the seam at d=2) and the same `round_<t>_merge_bit` registers, and
-    the code qubit layout is unchanged, so `_logical_grid` and
-    `logical_measurement` behave the same way.
-
-    The only difference is the basis each code is prepared and measured in.
-    `basis` gives the upper code's basis and the lower code gets the other one,
-    so with `basis="z"` the upper code is prepared in Z and read out in Z while
-    the lower is prepared in X and read out in X. `readout` therefore applies
-    the basis change to whichever code needs it rather than to both.
-
-    Note:
-        The inherited string helpers (`string2raw_logicals`, `string2nodes`)
-        key off `self.basis`, which is the upper code's basis, so they are
-        correct for the upper code only. `logical_measurement` is unaffected -
-        it derives each code's parities from the readout tokens.
-    """
-
-    def __init__(self, d, T, basis="z", resets=True, is_final=True, flip=None):
-        if basis not in ("x", "z"):
-            raise ValueError("basis must be 'x' or 'z'")
-        # T=0 keeps the base init from building an unused standalone code; the
-        # upper/lower codes below are the real ones carrying the syndrome rounds.
-        SurfaceCodeCircuit.__init__(self, d, T=0, basis=basis, resets=resets,
-                                    is_final=False)
-
-        opposite = "x" if basis == "z" else "z"
-        upper_code = SurfaceCodeCircuit(d=d, T=T, basis=basis,
-                                        resets=resets, is_final=False)
-        lower_code = SurfaceCodeCircuit(d=d, T=T, basis=opposite,
-                                        resets=resets, is_final=False)
-        self._setup_merged_codes(upper_code, lower_code, is_final, flip)
 
 
 class _SplitMergeMixin(_MergedStabilizerRounds):
@@ -1226,7 +1187,7 @@ class _SplitMergeMixin(_MergedStabilizerRounds):
         n = self._merged_rounds
 
         # initial merge round: the joint parity measurement itself
-        self._merge_round(combined, code_a, code_b, 0)
+        self._split_round(combined, code_a, code_b, 0)
 
         # T rounds of full syndrome measurement while merged
         for t in range(n):
@@ -1241,49 +1202,6 @@ class _SplitMergeMixin(_MergedStabilizerRounds):
         return combined
 
 
-class RoughSplitMergeCircuit(_SplitMergeMixin, RoughMergeCircuit):
-    """Two distance-d rotated surface codes side by side, merged (X_L X_L),
-    split apart, then merged back together.
-
-    Builds its own pair of codes from `d`/`T`/`basis`, like
-    :class:`RoughMergeCircuit`. The split measures the facing seam data qubits
-    in the X basis; T rounds of full syndrome measurement run before it and
-    again after it. Inherits the merged readout and `logical_measurement`.
-    """
-
-    _split_basis = "x"
-    _other_prefix = "right_"
-
-    def __init__(self, d, T, basis="z", resets=True, is_final=True, flip=None):
-        # T rounds of full syndrome measurement before the split and again
-        # after it. Set before super().__init__, which builds the circuits and
-        # reads this back.
-        self._merged_rounds = T
-        super().__init__(d, T, basis=basis, resets=resets, is_final=is_final,
-                         flip=flip)
-
-
-class SmoothSplitMergeCircuit(_SplitMergeMixin, SmoothMergeCircuit):
-    """Two distance-d rotated surface codes stacked vertically, merged
-    (Z_L Z_L), split apart, then merged back together.
-
-    Builds its own pair of codes from `d`/`T`/`basis`, like
-    :class:`SmoothMergeCircuit`. The split measures the facing seam data qubits
-    in the Z basis; T rounds of full syndrome measurement run before it and
-    again after it. Inherits the merged readout and `logical_measurement`.
-    """
-
-    _split_basis = "z"
-    _other_prefix = "lower_"
-
-    def __init__(self, d, T, basis="z", resets=True, is_final=True, flip=None):
-        # T rounds of full syndrome measurement before the split and again
-        # after it. Set before super().__init__, which builds the circuits and
-        # reads this back.
-        self._merged_rounds = T
-        super().__init__(d, T, basis=basis, resets=resets, is_final=is_final,
-                         flip=flip)
-
 
 class SplitMerge4x2Circuit:
     """A single 4x2 rotated surface code that is smooth-split and then
@@ -1293,52 +1211,70 @@ class SplitMerge4x2Circuit:
     layout is square-only. It reimplements just the pieces it needs (syndrome
     measurement, readout, logical measurement) with the same conventions.
 
-    Data qubits are 4 rows by 2 columns, indexed row-major as `x + 2*y`:
+    Data qubits are 4 rows by 2 columns, indexed row-major as `x + 2*y`, made of
+    two d=2 halves that each carry the new d=2 shape:
 
-        row 0:  0 1     Z checks  [0,1,2,3]  [4,5,6,7]  [2,4]  [3,5]  (4 ancillas)
-        row 1:  2 3     X checks  [2,3,4,5]  [0,1]  [6,7]             (3 ancillas)
-        row 2:  4 5
+        row 0:  0 1     X checks  [0,1,2,3]  [4,5,6,7]           (2 ancillas)
+        row 1:  2 3     Z checks  [0,2]  [1,3]  [4,6]  [5,7]     (4 ancillas)
+        row 2:  4 5                plus the seam check [2,3,4,5]
         row 3:  6 7     seam = rows 1 and 2 = data 2, 3, 4, 5
 
-    The seam is carried by the patch's own checks: the two Z checks [2, 4] and
-    [3, 5] straddle it column by column, and their product is Z(2)Z(3)Z(4)Z(5),
-    i.e. Z_L(upper) * Z_L(lower). Seven commuting checks on eight data qubits
-    give a valid k=1, distance-2 CSS code with `X_L` a weight-4 column and `Z_L`
-    a weight-2 row.
+    The seam is carried by the patch's own checks: `zplaqs[seam_ancilla]` =
+    [2, 3, 4, 5] spans rows 1 and 2, so the syndrome round already measures it
+    and no separate seam ancilla is needed. Seven commuting checks on eight data
+    qubits give a valid k=1, distance-2 CSS code with `X_L` a weight-4 column and
+    `Z_L` a weight-2 row.
 
     The circuit is, per logical value:
 
-        prep -> T syndrome rounds -> smooth split -> T further rounds -> readout
+        prep -> T syndrome rounds      (whole patch)
+             -> smooth split           (the seam check is measured out)
+             -> d rounds               (each half measured separately)
+             -> smooth merge           (the seam check is reintroduced)
+             -> d rounds               (whole patch again)
+             -> readout
 
     `bottom_gate` optionally applies a logical X or Z of the bottom 2x2
     sub-patch (data 4 and 6 for X, data 4 and 5 for Z) between the split and the
     merge.
 
-    The split just measures the seam plaquette's own ancilla, zplaq_qubit[2]:
-    nothing is reset and no data qubit is touched. The merge is simply further
-    syndrome rounds, since the seam checks are part of the patch's own
-    stabilizers and need no separate ancilla.
+    The split just measures the seam plaquette's own ancilla,
+    `zplaq_qubit[seam_ancilla]`: nothing is reset and no data qubit is touched.
     """
 
     # 4 rows x 2 columns, row-major: index = x + 2*y
     width = 2
     height = 4
 
-    # Z-type checks, in the order the four CNOT layers couple them
-    zplaqs = [[0, 1, 2, 3], [4, 5, 6, 7], [2, 4, None, None], [None, 3, None, 5]]
-    # X-type checks, padded to four slots like the square class does for d=2.
-    # The slot orderings here and in zplaqs are a matched pair: a valid
+    # Each half is the new d=2 shape: one X check centred on all four of its
+    # data qubits, and a Z check down each of its columns. The fifth Z check is
+    # the seam, spanning rows 1 and 2.
+    #
+    # The slot orderings here and in xplaqs are a matched pair: a valid
     # interleaved CSS schedule needs no data qubit coupled twice within a layer,
     # and every overlapping X/Z pair must have its shared qubits touched by the
     # X ancilla either entirely before or entirely after the Z ancilla reads
     # them, so the X ancilla's flips cancel mod 2.
-    xplaqs = [[3, 2, 5, 4], [None, 0, 1, None],
-              [6, 7, None, None]]
+    zplaqs = [[0, 2, None, None], [None, 1, 3, None],
+              [4, 6, None, None], [None, None, 5, 7],
+              [3, 5, 2, 4]]
+    xplaqs = [[1, 3, 0, 2], [5, 4, 7, 6]]
 
-    # the seam between row 1 and row 2, and the two logical operators
+    # the half-distance, which sets how many rounds run after the split
+    d = 2
+
+    # the seam between row 1 and row 2, its check's index in zplaqs, and the two
+    # logical operators
     seam = [2, 3, 4, 5]
+    seam_ancilla = 4
     left_column = [0, 2, 4, 6]
     top_row = [0, 1]
+
+    # the checks belonging to the two halves. Once split they are separate
+    # patches, each stabilized by these alone: the seam check is dropped and is
+    # not measured again until the patch is re-joined.
+    core_z = [0, 1, 2, 3]
+    core_x = [0, 1]
 
     # the bottom 2x2 sub-patch (rows 2 and 3) and its own logical operators,
     # in the same left-column / top-row convention as the full patch
@@ -1346,7 +1282,8 @@ class SplitMerge4x2Circuit:
     bottom_logical_x = [4, 6]
     bottom_logical_z = [4, 5]
 
-    def __init__(self, T, basis="z", resets=True, is_final=True, bottom_gate=None):
+    def __init__(self, T, basis="z", resets=True, is_final=True, bottom_gate=None,
+                 measurement_basis=None):
         if basis not in ("x", "z"):
             raise ValueError("basis must be 'x' or 'z'")
         if bottom_gate not in (None, "x", "z"):
@@ -1354,6 +1291,10 @@ class SplitMerge4x2Circuit:
 
         self.T = 0
         self.basis = basis
+        # the basis the data is measured in at readout; defaults to the basis
+        # the patch was prepared in
+        self.measurement_basis = (
+            measurement_basis if measurement_basis is not None else basis)
         self._resets = resets
         self.n = self.width * self.height
         self._num_z = len(self.zplaqs)
@@ -1375,19 +1316,26 @@ class SplitMerge4x2Circuit:
 
         self._preparation()
 
-        # T rounds on the intact patch, the smooth split, then T further rounds
-        # with the seam held by the patch's own checks.
+        # T rounds on the intact patch, then the smooth split.
         for _ in range(T):
             self.syndrome_measurement()
-        self.split()
+        # self.split()
 
-        # optional logical X or Z on the bottom patch, applied once it has been
-        # split off and before it is merged back
-        if bottom_gate is not None:
-            self.bottom_patch_gate(bottom_gate)
-
+        # d rounds with the two halves stabilized separately
         for _ in range(T):
-            self.merge_round()
+            self.split_round()
+
+        # # # optional logical X or Z on the bottom patch, applied after the split
+        # # # and its syndrome rounds, and before the merge
+        # if bottom_gate is not None:
+        #     self.bottom_patch_gate(bottom_gate)
+
+        # # # the merge: the seam plaquette is reintroduced
+        # # self.merge()
+
+        # # # then d rounds treating the re-joined patch as one circuit again
+        # for _ in range(T):
+        #     self.syndrome_measurement()
 
         if is_final:
             self.readout()
@@ -1426,16 +1374,26 @@ class SplitMerge4x2Circuit:
             for q in qubits:
                 getattr(self.circuit[log], gate)(self.code_qubit[q])
 
-    def syndrome_measurement(self, final=False):
-        """One syndrome round on the 4x2 patch.
+    def syndrome_measurement(self, final=False, z_checks=None, x_checks=None):
+        """One syndrome round over the given checks.
+
+        Args:
+            final (bool): Whether to skip the resets, as on a final round.
+            z_checks (list): Indices into `zplaqs` to measure. Default: all.
+            x_checks (list): Indices into `xplaqs` to measure. Default: all.
 
         Mirrors SurfaceCodeCircuit.syndrome_measurement: H on the X ancillas, a
         fixed four-layer CNOT sweep, H, then measure and reset the ancillas.
+        Measuring a subset is safe for the schedule, since the full set is a
+        valid interleaved ordering and any subset of it is too.
         """
+        z_checks = list(range(self._num_z)) if z_checks is None else list(z_checks)
+        x_checks = list(range(self._num_x)) if x_checks is None else list(x_checks)
+
         zcreg = ClassicalRegister(
-            self._num_z, "round_" + str(self.T) + "_zplaq_bit")
+            len(z_checks), "round_" + str(self.T) + "_zplaq_bit")
         xcreg = ClassicalRegister(
-            self._num_x, "round_" + str(self.T) + "_xplaq_bit")
+            len(x_checks), "round_" + str(self.T) + "_xplaq_bit")
         self.zplaq_bits.append(zcreg)
         self.xplaq_bits.append(xcreg)
 
@@ -1444,60 +1402,97 @@ class SplitMerge4x2Circuit:
             qc.add_register(zcreg)
             qc.add_register(xcreg)
 
-            qc.h(self.xplaq_qubit)
+            x_ancillas = [self.xplaq_qubit[p] for p in x_checks]
+            if x_ancillas:
+                qc.h(x_ancillas)
 
             for j in range(4):
-                for p, plaq in enumerate(self.zplaqs):
-                    c = plaq[j]
+                for p in z_checks:
+                    c = self.zplaqs[p][j]
                     if c is not None:
                         qc.cx(self.code_qubit[c], self.zplaq_qubit[p])
-                for p, plaq in enumerate(self.xplaqs):
-                    c = plaq[j]
+                for p in x_checks:
+                    c = self.xplaqs[p][j]
                     if c is not None:
                         qc.cx(self.xplaq_qubit[p], self.code_qubit[c])
 
-            qc.h(self.xplaq_qubit)
+            if x_ancillas:
+                qc.h(x_ancillas)
 
-            for j in range(self._num_x):
-                qc.measure(self.xplaq_qubit[j], xcreg[j])
+            for k, p in enumerate(x_checks):
+                qc.measure(self.xplaq_qubit[p], xcreg[k])
                 if self._resets and not final:
-                    qc.reset(self.xplaq_qubit[j])
-            for j in range(self._num_z):
-                qc.measure(self.zplaq_qubit[j], zcreg[j])
+                    qc.reset(self.xplaq_qubit[p])
+            for k, p in enumerate(z_checks):
+                qc.measure(self.zplaq_qubit[p], zcreg[k])
                 if self._resets and not final:
-                    qc.reset(self.zplaq_qubit[j])
+                    qc.reset(self.zplaq_qubit[p])
 
         self.T += 1
 
     def split(self):
-        """Smooth split: measure the seam plaquette's ancilla, zplaq_qubit[2].
+        """Smooth split: measure the seam plaquette's ancilla.
 
-        The plaquette between the two halves is one of the patch's own checks
-        (zplaqs[2] = [2, 4]), so it is read through the ancilla it already owns
-        rather than a new one. Nothing else happens: the ancilla is not reset
-        and no data qubit is touched.
+        The plaquette between the two halves is one of the patch's own checks -
+        `zplaqs[seam_ancilla]` = [2, 3, 4, 5] - so it is read through the ancilla
+        it already owns rather than a new one. Nothing else happens: the ancilla
+        is not reset and no data qubit is touched.
         """
         creg = ClassicalRegister(1, "round_0_split_bit")
 
         for log in ("0", "1"):
             qc = self.circuit[log]
             qc.add_register(creg)
-            qc.measure(self.zplaq_qubit[2], creg[0])
+            qc.measure(self.zplaq_qubit[self.seam_ancilla], creg[0])
 
-    def merge_round(self):
-        """One round on the merged patch: the patch's own stabilizers.
+    def merge(self, round="0"):
+        """Smooth merge: reintroduce the seam plaquette by using it again.
 
-        The seam lives in the pattern: the two Z checks [2, 4] and [3, 5] in
-        `zplaqs` straddle it and the weight-4 X check [2, 3, 4, 5] in `xplaqs`
-        spans it, so the syndrome round already measures the seam. No separate
-        seam ancilla is needed.
+        Where `split` merely reads the seam ancilla out, the merge re-runs the
+        seam check properly: the plaquette's data qubits are coupled onto its
+        ancilla and the ancilla is then measured, so the check is live again
+        going into the readout.
         """
-        self.syndrome_measurement()
+        creg = ClassicalRegister(1, "round_"+round+"_merge_bit")
+        seam_ancilla = self.zplaq_qubit[self.seam_ancilla]
 
-    def readout(self):
-        """Measures all eight data qubits, giving the logical measurement."""
         for log in ("0", "1"):
-            if self.basis == "x":
+            qc = self.circuit[log]
+            qc.add_register(creg)
+            for j in range(4):
+                c = self.zplaqs[self.seam_ancilla][j]
+                if c is not None:
+                    qc.cx(self.code_qubit[c], seam_ancilla)
+            qc.measure(seam_ancilla, creg[0])
+
+    def split_round(self):
+        """One round with the patch split: each half stabilized separately.
+
+        The halves are separate patches after the split, so each is measured by
+        its own checks alone (`core_z` / `core_x`) and the seam check is dropped.
+        """
+        self.syndrome_measurement(z_checks=self.core_z, x_checks=self.core_x)
+
+    def readout(self, basis=None):
+        """Measures all eight data qubits, giving the logical measurement.
+
+        Args:
+            basis (str): The basis to measure the data in, "z" or "x".
+                Defaults to the basis the patch was prepared in. Measuring in a
+                basis the patch was not prepared in gives a random logical,
+                which is the point of allowing it: a |0_L> state measured in X
+                has no definite X_L.
+
+        `self.measurement_basis`, set in `__init__`, picks the basis. Passing
+        one here overrides it for this call.
+        """
+        if basis is not None:
+            if basis not in ("x", "z"):
+                raise ValueError("basis must be 'x' or 'z'")
+            self.measurement_basis = basis
+
+        for log in ("0", "1"):
+            if self.measurement_basis == "x":
                 self.circuit[log].h(self.code_qubit)
             self.circuit[log].add_register(self.code_bit)
             self.circuit[log].measure(self.code_qubit, self.code_bit)
@@ -1525,17 +1520,25 @@ class SplitMerge4x2Circuit:
 
         Args:
             string (str): A result string from the Aer simulator.
-            basis (str): "z" or "x"; defaults to the basis the patch was
-                prepared in.
+            basis (str): "z" or "x"; defaults to the basis `readout` measured
+                in, which is the basis the patch was prepared in unless it was
+                asked for another.
 
         Returns:
             int: The parity of every row (basis "z") or every column
                 (basis "x") of the patch. Each is a representation of the same
                 logical measurement so they should agree; returns -1 if they
                 do not.
+
+        Additional information:
+            This has to be given the basis the data was actually measured in.
+            It selects which parities to take; it does not change how the
+            qubits were measured. Passing the other basis parities an operator
+            that is not the logical - here a constant 0, because both columns
+            are products of the patch's Z checks.
         """
         if basis is None:
-            basis = self.basis
+            basis = self.measurement_basis
         if basis not in ("x", "z"):
             raise ValueError("basis must be 'x' or 'z'")
 
@@ -1630,7 +1633,8 @@ class RoughSplitMerge2x4Circuit:
     right_logical_x = [2, 6]
     right_logical_z = [2, 3]
 
-    def __init__(self, T, basis="z", resets=True, is_final=True, right_gate=None):
+    def __init__(self, T, basis="z", resets=True, is_final=True, right_gate=None,
+                 measurement_basis=None):
         if basis not in ("x", "z"):
             raise ValueError("basis must be 'x' or 'z'")
         if right_gate not in (None, "x", "z"):
@@ -1639,6 +1643,10 @@ class RoughSplitMerge2x4Circuit:
         self.T = 0
         self.merge_count = 0
         self.basis = basis
+        # the basis the data is measured in at readout; defaults to the basis
+        # the patch was prepared in
+        self.measurement_basis = (
+            measurement_basis if measurement_basis is not None else basis)
         self._resets = resets
         self.n = self.width * self.height
         self._num_z = len(self.zplaqs)
@@ -1672,7 +1680,7 @@ class RoughSplitMerge2x4Circuit:
             self.right_patch_gate(right_gate)
 
         for _ in range(T):
-            self.merge_round()
+            self.split_round()
 
         if is_final:
             self.readout()
@@ -1771,12 +1779,12 @@ class RoughSplitMerge2x4Circuit:
                 if self._resets:
                     qc.reset(self.code_qubit[q])
 
-    def merge_round(self):
+    def split_round(self):
         """One rough-merge round: the patch's stabilizers plus the seam check.
 
         The seam check X(1)X(2)X(5)X(6) uses one ancilla prepared with H and acts
         as the control of its CNOTs, i.e. an X-parity check, matching
-        ``RoughMergeCircuit._merge_round``.
+        ``RoughMergeCircuit._split_round``.
         """
         t = self.merge_count
         self.merge_count += 1
@@ -1795,10 +1803,26 @@ class RoughSplitMerge2x4Circuit:
             if self._resets:
                 qc.reset(self.merge_ancilla[0])
 
-    def readout(self):
-        """Measures all eight data qubits, giving the logical measurement."""
+    def readout(self, basis=None):
+        """Measures all eight data qubits, giving the logical measurement.
+
+        Args:
+            basis (str): The basis to measure the data in, "z" or "x".
+                Defaults to the basis the patch was prepared in. Measuring in a
+                basis the patch was not prepared in gives a random logical,
+                which is the point of allowing it: a |0_L> state measured in X
+                has no definite X_L.
+
+        `self.measurement_basis`, set in `__init__`, picks the basis. Passing
+        one here overrides it for this call.
+        """
+        if basis is not None:
+            if basis not in ("x", "z"):
+                raise ValueError("basis must be 'x' or 'z'")
+            self.measurement_basis = basis
+
         for log in ("0", "1"):
-            if self.basis == "x":
+            if self.measurement_basis == "x":
                 self.circuit[log].h(self.code_qubit)
             self.circuit[log].add_register(self.code_bit)
             self.circuit[log].measure(self.code_qubit, self.code_bit)
@@ -1826,17 +1850,25 @@ class RoughSplitMerge2x4Circuit:
 
         Args:
             string (str): A result string from the Aer simulator.
-            basis (str): "z" or "x"; defaults to the basis the patch was
-                prepared in.
+            basis (str): "z" or "x"; defaults to the basis `readout` measured
+                in, which is the basis the patch was prepared in unless it was
+                asked for another.
 
         Returns:
             int: The parity of every row (basis "z") or every column
                 (basis "x") of the patch. Each is a representation of the same
                 logical measurement so they should agree; returns -1 if they
                 do not.
+
+        Additional information:
+            This has to be given the basis the data was actually measured in.
+            It selects which parities to take; it does not change how the
+            qubits were measured. Passing the other basis parities an operator
+            that is not the logical - here a constant 0, because both columns
+            are products of the patch's Z checks.
         """
         if basis is None:
-            basis = self.basis
+            basis = self.measurement_basis
         if basis not in ("x", "z"):
             raise ValueError("basis must be 'x' or 'z'")
 

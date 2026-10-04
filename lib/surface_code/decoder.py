@@ -96,9 +96,15 @@ class MWPM_Decoder:
             for boundary in range(2):
                 if opsets[p] & boundary_sets[boundary]:
                     for t in range(self.layers):
+                        # At d=2 a single stabiliser can touch both
+                        # boundaries, which would put two parallel boundary
+                        # edges on the same vertex. pymatching rejects that
+                        # under its default 'disallow' strategy, so keep the
+                        # edges independent and let MWPM pick the cheaper one.
                         matching.add_boundary_edge(
                             self._vertex(p, t),
-                            weight=self._w_data, fault_ids={boundary})
+                            weight=self._w_data, fault_ids={boundary},
+                            merge_strategy="independent")
         return matching
 
     def nodes2syndrome(self, nodes):
