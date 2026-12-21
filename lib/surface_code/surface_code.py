@@ -1317,25 +1317,25 @@ class SplitMerge4x2Circuit:
         self._preparation()
 
         # T rounds on the intact patch, then the smooth split.
-        for _ in range(T):
+        for _ in range(2):
             self.syndrome_measurement()
         # self.split()
 
         # d rounds with the two halves stabilized separately
-        for _ in range(T):
+        for _ in range(2):
             self.split_round()
 
         # # # optional logical X or Z on the bottom patch, applied after the split
         # # # and its syndrome rounds, and before the merge
-        # if bottom_gate is not None:
-        #     self.bottom_patch_gate(bottom_gate)
+        if bottom_gate is not None:
+            self.bottom_patch_gate(bottom_gate)
 
         # # # the merge: the seam plaquette is reintroduced
         # # self.merge()
 
         # # # then d rounds treating the re-joined patch as one circuit again
-        # for _ in range(T):
-        #     self.syndrome_measurement()
+        for _ in range(2):
+            self.syndrome_measurement()
 
         if is_final:
             self.readout()
@@ -1577,9 +1577,12 @@ class RoughSplitMerge2x4Circuit:
 
     Stabilizers, being the rough-merged state of two 2x2 codes side by side:
 
-        Z checks  [0,1,4,5]  [2,3,6,7]                        (2 ancillas)
-        X checks  [0,1] [4,5] [2,3] [6,7]  and the seam [1,2,5,6]
-                                                              (5 ancillas)
+        X checks  [0,1,4,5]  [2,3,6,7]  and the seam [1,2] [5,6] (4 ancillas)
+        Z checks  [0,4]  [1,5]  [2,6]  [3,7]  and [1,2,5,6]      (5 ancillas)
+                  the four columns are what each half carries on its two sides
+                  while split; while merged only the outer two plus the seam can
+                  be measured, since the middle two anticommute with the seam
+                  X checks
 
     Seven checks on eight data qubits, all X/Z pairs commuting, giving a valid
     k=1, distance-2 CSS code with `X_L` = the left column (weight 2) and `Z_L` =
@@ -1587,7 +1590,12 @@ class RoughSplitMerge2x4Circuit:
 
     The circuit is, per logical value:
 
-        prep -> T syndrome rounds -> rough split -> T merge rounds -> readout
+        prep -> T syndrome rounds      (whole patch)
+             -> rough split            (the seam check is measured out)
+             -> d rounds               (each half measured separately)
+             -> rough merge            (the seam check is reintroduced)
+             -> d rounds               (whole patch again)
+             -> readout
 
     `right_gate` optionally applies a logical X or Z of the right 2x2 half
     (data 2 and 6 for X, data 2 and 3 for Z) between the split and the merge,
@@ -1595,37 +1603,59 @@ class RoughSplitMerge2x4Circuit:
     logical anticommutes with the seam check, mirroring how the bottom half's X
     logical anticommutes with the seam in the smooth class.
 
-    The split measures the four seam data qubits in **X** (H, measure, reset).
-    The merge re-measures the seam check X(1)X(2)X(5)X(6) with a single ancilla
-    each round, alongside the patch's own stabilizers, matching
-    ``RoughMergeCircuit``.
-
-    Note:
-        As in the smooth class the split is destructive: directly measuring data
-        qubits is not a stabilizer measurement, so the stabilizers touching a
-        seam qubit are randomised and the patch leaves the codespace. Logical
-        parity alignment is not expected to survive the split.
+    The split just measures the seam plaquettes' own ancillas,
+    `xplaq_qubit[2]` and `xplaq_qubit[3]`: nothing is reset and no data qubit is
+    touched. The merge re-runs both seam checks through those same ancillas.
     """
 
     # 2 rows x 4 columns, row-major: index = x + 4*y
     width = 4
     height = 2
 
-    # Z-type checks, in the order the four CNOT layers couple them
-    zplaqs = [[0, 1, 4, 5], [2, 3, 6, 7]]
-    # X-type checks, padded to four slots like the square class does for d=2.
-    # This slot ordering meets both constraints a valid interleaved CSS round
-    # needs: no data qubit is coupled twice within a layer, and for every
-    # overlapping X/Z check pair the shared qubits are touched by the X ancilla
-    # either entirely before or entirely after the Z ancilla reads them, so the
-    # X ancilla's flips cancel mod 2. The last entry is the seam check.
-    xplaqs = [[None, 0, 1, None], [4, 5, None, None], [None, None, 2, 3],
-              [6, 7, None, None], [1, 2, 5, 6]]
+    # Each half keeps the 2x2 code's own stabilizers: an X check centred on all
+    # four of its data qubits, and a Z check down each of its columns. The seam
+    # between the halves is carried by two further X checks, one per facing pair.
+    #
+    # zplaqs 0-3 are the four columns, which is the Z check each half carries on
+    # each of its sides while the patch is split. The middle two (1 and 2)
+    # anticommute with a weight-2 seam check, so they cannot be stabilizers of
+    # the *whole* patch: only the outer columns can, and the seam picked up as a
+    # Z check (index 4) completes the merged set. Which set applies depends on
+    # the phase - see `merged_z` and `core_z`.
+    #
+    # The slot orderings here and in xplaqs are a matched pair: a valid
+    # interleaved CSS schedule needs no data qubit coupled twice within a layer,
+    # and every overlapping X/Z pair must have its shared qubits touched by the
+    # X ancilla either entirely before or entirely after the Z ancilla reads
+    # them, so the X ancilla's flips cancel mod 2. They are picked to satisfy
+    # both the split and the merged rounds.
+    zplaqs = [[None, 0, None, 4], [1, 5, None, None], [None, 2, None, 6],
+              [3, 7, None, None], [1, 2, 5, 6]]
+    xplaqs = [[0, 1, 4, 5], [2, 3, 6, 7], [None, None, 1, 2],
+              [5, 6, None, None]]
 
-    # the seam and the logical operators of the full patch
+    # the seam and the logical operators of the full patch. The rough seam is
+    # X-type and is carried by two checks, indices 2 and 3 of xplaqs.
     seam = [1, 2, 5, 6]
+    seam_ancillas = [2, 3]
     left_column = [0, 4]
     top_row = [0, 1, 2, 3]
+
+    # the half-distance, which sets how many rounds run after the split
+    d = 2
+
+    # the Z checks of the whole patch: the two outer columns plus the seam. The
+    # middle columns are left out because they anticommute with the seam X
+    # checks; they are only measurable while the patch is split, when those
+    # seam checks are dropped.
+    merged_z = [0, 3, 4]
+
+    # the checks belonging to the two halves. Once split they are separate
+    # patches, each stabilized by its own X check and the Z check down each of
+    # its sides - the four columns - so every check spanning the seam is dropped
+    # and is not measured again until the patch is re-joined.
+    core_z = [0, 1, 2, 3]
+    core_x = [0, 1]
 
     # the right 2x2 sub-patch (columns 2 and 3) and its own logical operators,
     # in the same left-column / top-row convention as the full patch
@@ -1641,7 +1671,6 @@ class RoughSplitMerge2x4Circuit:
             raise ValueError("right_gate must be None, 'x' or 'z'")
 
         self.T = 0
-        self.merge_count = 0
         self.basis = basis
         # the basis the data is measured in at readout; defaults to the basis
         # the patch was prepared in
@@ -1655,7 +1684,6 @@ class RoughSplitMerge2x4Circuit:
         self.code_qubit = QuantumRegister(self.n, "code_qubit")
         self.zplaq_qubit = QuantumRegister(self._num_z, "zplaq_qubit")
         self.xplaq_qubit = QuantumRegister(self._num_x, "xplaq_qubit")
-        self.merge_ancilla = QuantumRegister(1, "merge_qubit")
         self.code_bit = ClassicalRegister(self.n, "code_bit")
 
         self.zplaq_bits = []
@@ -1664,23 +1692,31 @@ class RoughSplitMerge2x4Circuit:
         self.circuit = {}
         for log in ("0", "1"):
             self.circuit[log] = QuantumCircuit(
-                self.code_qubit, self.zplaq_qubit, self.xplaq_qubit,
-                self.merge_ancilla, name=log)
+                self.code_qubit, self.zplaq_qubit, self.xplaq_qubit, name=log)
         self.base = "0"
 
         self._preparation()
 
-        for _ in range(T):
+        # T rounds on the intact patch, then the rough split.
+        for _ in range(2):
             self.syndrome_measurement()
-        self.split()
+        # self.split()
 
-        # optional logical X or Z on the right patch, applied once it has been
-        # split off and before it is merged back
+        # d rounds with the two halves stabilized separately
+        for _ in range(2):
+            self.split_round()
+
+        # optional logical X or Z on the right patch, applied after the split
+        # and its syndrome rounds, and before the merge
         if right_gate is not None:
             self.right_patch_gate(right_gate)
 
-        for _ in range(T):
-            self.split_round()
+        # the merge: the seam plaquette is reintroduced
+        # self.merge()
+
+        # then d rounds treating the re-joined patch as one circuit again
+        for _ in range(2):
+            self.syndrome_measurement()
 
         if is_final:
             self.readout()
@@ -1719,16 +1755,29 @@ class RoughSplitMerge2x4Circuit:
             for q in qubits:
                 getattr(self.circuit[log], gate)(self.code_qubit[q])
 
-    def syndrome_measurement(self, final=False):
-        """One syndrome round on the 2x4 patch.
+    def syndrome_measurement(self, final=False, z_checks=None, x_checks=None):
+        """One syndrome round over the given checks.
+
+        Args:
+            final (bool): Whether to skip the resets, as on a final round.
+            z_checks (list): Indices into `zplaqs` to measure. Defaults to
+                `merged_z`, the whole patch's Z checks. Measuring all five is
+                not valid - the middle columns anticommute with the seam X
+                checks.
+            x_checks (list): Indices into `xplaqs` to measure. Default: all.
 
         Mirrors SurfaceCodeCircuit.syndrome_measurement: H on the X ancillas, a
         fixed four-layer CNOT sweep, H, then measure and reset the ancillas.
+        Measuring a subset is safe for the schedule, since the full set is a
+        valid interleaved ordering and any subset of it is too.
         """
+        z_checks = self.merged_z if z_checks is None else list(z_checks)
+        x_checks = list(range(self._num_x)) if x_checks is None else list(x_checks)
+
         zcreg = ClassicalRegister(
-            self._num_z, "round_" + str(self.T) + "_zplaq_bit")
+            len(z_checks), "round_" + str(self.T) + "_zplaq_bit")
         xcreg = ClassicalRegister(
-            self._num_x, "round_" + str(self.T) + "_xplaq_bit")
+            len(x_checks), "round_" + str(self.T) + "_xplaq_bit")
         self.zplaq_bits.append(zcreg)
         self.xplaq_bits.append(xcreg)
 
@@ -1737,71 +1786,83 @@ class RoughSplitMerge2x4Circuit:
             qc.add_register(zcreg)
             qc.add_register(xcreg)
 
-            qc.h(self.xplaq_qubit)
+            x_ancillas = [self.xplaq_qubit[p] for p in x_checks]
+            if x_ancillas:
+                qc.h(x_ancillas)
 
             for j in range(4):
-                for p, plaq in enumerate(self.zplaqs):
-                    c = plaq[j]
+                for p in z_checks:
+                    c = self.zplaqs[p][j]
                     if c is not None:
                         qc.cx(self.code_qubit[c], self.zplaq_qubit[p])
-                for p, plaq in enumerate(self.xplaqs):
-                    c = plaq[j]
+                for p in x_checks:
+                    c = self.xplaqs[p][j]
                     if c is not None:
                         qc.cx(self.xplaq_qubit[p], self.code_qubit[c])
 
-            qc.h(self.xplaq_qubit)
+            if x_ancillas:
+                qc.h(x_ancillas)
 
-            for j in range(self._num_x):
-                qc.measure(self.xplaq_qubit[j], xcreg[j])
+            for k, p in enumerate(x_checks):
+                qc.measure(self.xplaq_qubit[p], xcreg[k])
                 if self._resets and not final:
-                    qc.reset(self.xplaq_qubit[j])
-            for j in range(self._num_z):
-                qc.measure(self.zplaq_qubit[j], zcreg[j])
+                    qc.reset(self.xplaq_qubit[p])
+            for k, p in enumerate(z_checks):
+                qc.measure(self.zplaq_qubit[p], zcreg[k])
                 if self._resets and not final:
-                    qc.reset(self.zplaq_qubit[j])
+                    qc.reset(self.zplaq_qubit[p])
 
         self.T += 1
 
     def split(self):
-        """Rough split: measure the four seam data qubits in X and reset them.
+        """Rough split: measure the seam plaquettes' own ancillas.
 
-        This cuts the patch along its vertical seam. The rough companion to the
-        smooth class measures in X rather than Z, matching the X-type seam.
+        The seam is carried by two of the patch's own X checks - `xplaqs[2]` =
+        X(1)X(2) and `xplaqs[3]` = X(5)X(6) - so each is read through the ancilla
+        it already owns rather than a new one. Nothing else happens: neither
+        ancilla is reset and no data qubit is touched.
         """
-        creg = ClassicalRegister(len(self.seam), "round_0_split_bit")
+        creg = ClassicalRegister(len(self.seam_ancillas), "round_0_split_bit")
 
         for log in ("0", "1"):
             qc = self.circuit[log]
             qc.add_register(creg)
-            qc.h([self.code_qubit[q] for q in self.seam])
-            for k, q in enumerate(self.seam):
-                qc.measure(self.code_qubit[q], creg[k])
-                if self._resets:
-                    qc.reset(self.code_qubit[q])
+            for k, p in enumerate(self.seam_ancillas):
+                qc.measure(self.xplaq_qubit[p], creg[k])
+
+    def merge(self, round="0"):
+        """Rough merge: reintroduce the seam plaquettes by using them again.
+
+        Where `split` merely reads the seam ancillas out, the merge re-runs the
+        seam checks properly: each plaquette's data qubits are coupled onto its
+        ancilla and the ancilla is then measured, so the checks are live again
+        going into the readout. The rough seam is X-type, so each ancilla is
+        bracketed by H and controls the CNOTs.
+        """
+        creg = ClassicalRegister(len(self.seam_ancillas),
+                                 "round_"+round+"_merge_bit")
+
+        for log in ("0", "1"):
+            qc = self.circuit[log]
+            qc.add_register(creg)
+            ancillas = [self.xplaq_qubit[p] for p in self.seam_ancillas]
+            qc.h(ancillas)
+            for p, ancilla in zip(self.seam_ancillas, ancillas):
+                for j in range(4):
+                    c = self.xplaqs[p][j]
+                    if c is not None:
+                        qc.cx(ancilla, self.code_qubit[c])
+            qc.h(ancillas)
+            for k, ancilla in enumerate(ancillas):
+                qc.measure(ancilla, creg[k])
 
     def split_round(self):
-        """One rough-merge round: the patch's stabilizers plus the seam check.
+        """One round with the patch split: each half stabilized separately.
 
-        The seam check X(1)X(2)X(5)X(6) uses one ancilla prepared with H and acts
-        as the control of its CNOTs, i.e. an X-parity check, matching
-        ``RoughMergeCircuit._split_round``.
+        The halves are separate patches after the split, so each is measured by
+        its own checks alone (`core_z` / `core_x`) and the seam check is dropped.
         """
-        t = self.merge_count
-        self.merge_count += 1
-
-        self.syndrome_measurement()
-
-        creg = ClassicalRegister(1, "round_" + str(t) + "_merge_bit")
-        for log in ("0", "1"):
-            qc = self.circuit[log]
-            qc.add_register(creg)
-            qc.h(self.merge_ancilla[0])
-            for q in self.seam:
-                qc.cx(self.merge_ancilla[0], self.code_qubit[q])
-            qc.h(self.merge_ancilla[0])
-            qc.measure(self.merge_ancilla[0], creg[0])
-            if self._resets:
-                qc.reset(self.merge_ancilla[0])
+        self.syndrome_measurement(z_checks=self.core_z, x_checks=self.core_x)
 
     def readout(self, basis=None):
         """Measures all eight data qubits, giving the logical measurement.

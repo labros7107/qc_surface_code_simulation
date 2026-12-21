@@ -10,8 +10,8 @@ Logical Z-observable (OBSERVABLE_INCLUDE): rightmost column x=4
 
 Usage
 -----
-    outcomes = measure_logical(circuit, num_shots=1000)
-    print(f"Logical error rate: {outcomes.mean():.4f}")
+    outcomes = measure_logical(circuit, num_shots=1000)   # (shots, observables)
+    print(f"Logical error rate: {outcomes.mean(axis=0)}")   # one rate per observable
 """
 
 import stim
@@ -171,6 +171,7 @@ OBSERVABLE_INCLUDE(0) rec[-1] rec[-4] rec[-7] rec[-10] rec[-13]
 def build_mwpm_decoder(
     circuit: stim.Circuit,
     p_clamp: float = 0.499,
+    enable_correlations: bool = True,
 ) -> pymatching.Matching:
     """
     Build a PyMatching MWPM decoder from a stim circuit.
@@ -198,12 +199,19 @@ def build_mwpm_decoder(
         as the heaviest possible while remaining numerically valid — it still
         encodes "this error is overwhelmingly likely" to the decoder.
 
+    enable_correlations : bool
+        Correlated matching (default). A Y error flips X and Z checks together;
+        plain matching decodes the two separately and loses that link, while
+        correlated matching uses it. Pass the same flag to decode/decode_batch.
+
     Returns
     -------
     pymatching.Matching
         Ready-to-use MWPM decoder.
     """
-    dem = circuit.detector_error_model(decompose_errors=True)
+    # approximate_disjoint_errors lets stim convert channels such as HERALDED_ERASE;
+    # it changes nothing for circuits without them
+    dem = circuit.detector_error_model(decompose_errors=True, approximate_disjoint_errors=True)
 
     # Rebuild the DEM with all probabilities clamped below 1.0
     clamped_dem = stim.DetectorErrorModel()
@@ -216,7 +224,9 @@ def build_mwpm_decoder(
         else:
             clamped_dem.append(inst)
 
-    return pymatching.Matching.from_detector_error_model(clamped_dem)
+    return pymatching.Matching.from_detector_error_model(
+        clamped_dem, enable_correlations=enable_correlations
+    )
 
 
 def measure_logical(
@@ -225,6 +235,7 @@ def measure_logical(
     *,
     p_clamp: float = 0.499,
     seed: int | None = None,
+    enable_correlations: bool = True,
 ) -> np.ndarray:
     """
     Sample the circuit and return MWPM-corrected logical measurement outcomes.
@@ -251,15 +262,22 @@ def measure_logical(
         Passed to build_mwpm_decoder; clamps p=1 DEM edges.
     seed : int or None
         RNG seed for reproducibility.
+    enable_correlations : bool
+        Correlated matching (default); see build_mwpm_decoder.
 
     Returns
     -------
-    np.ndarray, shape (num_shots,), dtype uint8
-        Corrected logical Z outcomes per shot.
-        0 → no net logical error after correction.
+    np.ndarray, shape (num_shots, num_observables), dtype uint8
+        Corrected logical outcome per shot and per observable.
+        0 → no net logical error on that observable after correction.
         1 → logical error detected (uncorrectable by MWPM).
+
+        The circuit's observables are independent, so each column is decoded
+        on its own; they must not be folded into a single bit.
     """
-    matcher = build_mwpm_decoder(circuit, p_clamp=p_clamp)
+    matcher = build_mwpm_decoder(
+        circuit, p_clamp=p_clamp, enable_correlations=enable_correlations
+    )
 
     sampler = circuit.compile_detector_sampler(seed=seed)
     # det_samples : (num_shots, num_detectors)   — syndrome bits
@@ -269,15 +287,15 @@ def measure_logical(
         separate_observables=True,
     )
 
-    corrected = np.empty(num_shots, dtype=np.uint8)
-    print(obs_samples)
-    for i in range(num_shots):
-        # predicted_flip[j] = 1 if MWPM thinks observable j was flipped
-        predicted_flip = matcher.decode(det_samples[i])
-        # XOR: raw parity cancels with correction if MWPM is right
-        corrected[i] = (int(obs_samples[i, 0]) or int(obs_samples[i, 1])) ^ int(predicted_flip[0])
+    # predicted_flip[i, j] = 1 if MWPM thinks observable j was flipped in shot i
+    predicted_flip = matcher.decode_batch(
+        det_samples, enable_correlations=enable_correlations
+    )
 
-    return corrected
+    # XOR per observable: the raw parity cancels with the correction if MWPM
+    # is right about that observable. Observables are independent, so bit j of
+    # the raw sample must only ever be combined with bit j of the prediction.
+    return obs_samples.astype(np.uint8) ^ predicted_flip.astype(np.uint8)
 
 
 def exec_mwpm(circuit, shots, seed):
@@ -287,13 +305,15 @@ def exec_mwpm(circuit, shots, seed):
 
     sampler = circuit.compile_detector_sampler(seed=seed)
     _, obs_raw = sampler.sample(shots=shots, separate_observables=True)
-    raw = np.logical_and(obs_raw[:, 0], obs_raw[:, 1]).astype(int).tolist()
+    raw = obs_raw.astype(np.uint8)
 
-    print(f"  Raw observable parities   : {raw}")
-    print(f"  Corrected logical outcomes: {outcomes.tolist()}")
-    print(f"  Logical error rate        : {outcomes.mean():.2f}")
+    for j in range(circuit.num_observables):
+        print(f"  Observable {j}")
+        print(f"    Raw parities            : {raw[:, j].tolist()}")
+        print(f"    Corrected outcomes      : {outcomes[:, j].tolist()}")
+        print(f"    Logical error rate      : {outcomes[:, j].mean():.2f}")
     print()
-    print("  Raw = 1               → X error flipped the logical Z.")
+    print("  Raw = 1               → error flipped that logical observable.")
     print("  Corrected = 0         → MWPM identified and cancelled it.")
 
     return obs_raw
@@ -316,19 +336,7 @@ net correction to the logical observable.
 """)
 
     # --- 10-shot batch ---
-    print("--- 10-shot batch decode ---")
-    outcomes = measure_logical(SURFACE_CODE_CIRCUIT, num_shots=10, seed=42)
-
-    sampler = SURFACE_CODE_CIRCUIT.compile_detector_sampler(seed=42)
-    _, obs_raw = sampler.sample(shots=10, separate_observables=True)
-    raw = obs_raw[:, 0].astype(int).tolist()
-
-    print(f"  Raw observable parities   : {raw}")
-    print(f"  Corrected logical outcomes: {outcomes.tolist()}")
-    print(f"  Logical error rate        : {outcomes.mean():.2f}")
-    print()
-    print("  Raw = 1 on all shots  → X error flipped the logical Z.")
-    print("  Corrected = 0         → MWPM identified and cancelled it.")
+    exec_mwpm(SURFACE_CODE_CIRCUIT, 10, 42)
 
     # --- Step-by-step single shot ---
     print("\n--- Step-by-step single-shot decode ---")
@@ -344,7 +352,7 @@ net correction to the logical observable.
     print(f"  Detectors fired (syndrome) : {fired}")
     print(f"  Raw observable parity      : {obs_val}")
 
-    predicted_flip = matcher.decode(det_row)
+    predicted_flip = matcher.decode(det_row, enable_correlations=True)
     correction     = int(predicted_flip[0])
     result         = obs_val ^ correction
 
