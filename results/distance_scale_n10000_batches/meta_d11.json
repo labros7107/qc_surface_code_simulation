@@ -1,0 +1,12 @@
+{
+ "sha256": "491c92e741de1eabdaa8a98919b7643d90733b008da8869d7a7a16d92932c862",
+ "erasure": [
+  0.3
+ ],
+ "transit_depol": [
+  0.001
+ ],
+ "shots": 10000,
+ "batch": 500,
+ "seed": 69
+}
